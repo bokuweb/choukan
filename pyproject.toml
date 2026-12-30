@@ -1,0 +1,6 @@
+[project]
+name = "choukan"
+version = "0.1.0"
+description = "固定カメラのバスケ映像をコート平面に変換し、動きとスタッツを出すローカルアプリ"
+requires-python = ">=3.11,<3.14"
+dependencies = ["fastapi", "uvicorn", "numpy", "scipy", "opencv-python-headless", "rfdetr"]

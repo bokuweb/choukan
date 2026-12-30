@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>choukan</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f5f2,#171816);--fg:light-dark(#1d1e1b,#eceae4);--mute:light-dark(#66675f,#a3a298);--line:light-dark(#d9d7cf,#3a3b36);--card:light-dark(#fff,#20211e);--a:light-dark(#2a6fc9,#6aa5f0);--b:light-dark(#c9501c,#f08a5a);--on:light-dark(#fff,#171816)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:16px;margin:0}#name{color:var(--mute);margin-right:auto}
+main{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:20px;padding:20px}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr)}}
+button,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+button.main{background:var(--fg);color:var(--bg);border-color:var(--fg)}button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+#stage{position:relative;line-height:0}#stage video{width:100%;border-radius:6px}#stage svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.calib #stage svg{pointer-events:auto;cursor:crosshair}
+#court{width:100%;background:var(--card);border:1px solid var(--line);border-radius:6px;display:block}
+.ln{fill:none;stroke:var(--mute);stroke-width:.06}
+.mark{cursor:pointer;fill:var(--card);stroke:var(--fg);stroke-width:.08}.mark.done{fill:var(--fg)}.mark.sel{fill:var(--b);stroke:var(--b)}
+#focus{display:flex;gap:28px;margin-bottom:10px}#focus[hidden]{display:none}#focus b{display:block;font-size:30px;font-weight:500;line-height:1.15;font-variant-numeric:tabular-nums}#focus span{color:var(--mute)}
+.dot{cursor:pointer}
+button[aria-pressed=true]{background:var(--fg);color:var(--bg)}#share{margin:8px 0 0;color:var(--mute);font-variant-numeric:tabular-nums}
+#msg{min-height:1.5em;margin:10px 0;color:var(--mute)}#msg.err{color:var(--b)}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin-top:12px}th,td{text-align:right;padding:5px 8px;border-bottom:1px solid var(--line)}th{font-weight:500;color:var(--mute)}th:first-child,td:first-child{text-align:left}
+td button{padding:1px 10px}.t0{color:var(--a)}.t1{color:var(--b)}.off{opacity:.45}
+</style>
+<header><h1>choukan</h1><span id="name"></span>
+<button id="calib">コートの位置合わせ</button>
+<select id="det" aria-label="検出方法"><option value="rfdetr">RF-DETR（初回は約370MB取得）</option><option value="motion">動き検出（簡易）</option></select>
+<button id="run" class="main">解析する</button></header>
+<main><section><div id="stage"><video id="v" src="/video" controls muted playsinline></video><svg id="over"></svg></div><p id="msg" role="status"></p></section>
+<section><div id="focus" hidden><div><b id="gap"></b><span>最も近い相手まで</span></div><div><b id="speed"></b><span id="who"></span></div></div><svg id="court"></svg><div style="display:flex;gap:8px;margin-top:8px"><button id="half"></button><button id="space" aria-pressed="false">支配エリア</button></div><p id="share" hidden></p><div id="stats"></div></section></main>
+<script>
+const $=id=>document.getElementById(id),v=$('v'),NS='http://www.w3.org/2000/svg';
+let S,mode=false,sel=null,focus=null,space=false,pts=new Map(),half=true;
+const el=(p,t,a,text)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(text!=null)e.textContent=text;p.append(e);return e};
+const say=(m,err)=>{$('msg').textContent=m;$('msg').className=err?'err':''};
+const api=async(u,b)=>{const r=await fetch(u,b&&{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});const j=await r.json();if(!r.ok)throw Error(typeof j.detail=='string'?j.detail:'入力が正しくありません');return j};
+const key=(x,y)=>x+','+y;
+// コートの線 (m)。平面図と映像への重ね描きの両方で使う
+const arc=(cx,cy,r,a,b)=>Array.from({length:41},(_,i)=>{const t=a+(b-a)*i/40;return[cx+r*Math.cos(t),cy+r*Math.sin(t)]});
+const LINES=[[[0,0],[28,0],[28,15],[0,15],[0,0]],[[14,0],[14,15]],arc(14,7.5,1.8,0,2*Math.PI)];
+for(const m of[p=>p,([x,y])=>[28-x,y]]){const q=Math.asin(6.6/6.75);LINES.push([[0,5.05],[5.8,5.05],[5.8,9.95],[0,9.95]].map(m),arc(5.8,7.5,1.8,-Math.PI/2,Math.PI/2).map(m),[[0,.9],...arc(1.575,7.5,6.75,-q,q),[0,14.1]].map(m),arc(1.575,7.5,.225,0,2*Math.PI).map(m))}
+const toImg=([x,y])=>{const h=S.calibration.inverse,w=h[2][0]*x+h[2][1]*y+h[2][2];return w*Math.sign(h[2][2])<=1e-6?null:[(h[0][0]*x+h[0][1]*y+h[0][2])/w,(h[1][0]*x+h[1][1]*y+h[1][2])/w]};
+const at=(k,t)=>{const p=k.points;if(t<p[0][0]-.1||t>p.at(-1)[0]+.1)return null;let i=p.findIndex(q=>q[0]>=t);if(i<0)i=p.length-1;if(!i)return p[0].slice(1);const[a,b]=[p[i-1],p[i]],f=(t-a[0])/(b[0]-a[0]);return b[0]-a[0]>1.05?null:[a[1]+(b[1]-a[1])*Math.min(f,1),a[2]+(b[2]-a[2])*Math.min(f,1)]};
+const tracks=()=>(S.result?.tracks||[]).filter(k=>k.team>=0);
+function draw(){
+  const c=$('court'),o=$('over');c.replaceChildren();o.replaceChildren();
+  c.setAttribute('viewBox',half?'-1 -1 16 17':'-1 -1 30 17');$('half').textContent=half?'全面を表示':'半面を表示';
+  o.setAttribute('viewBox',`0 0 ${v.videoWidth||16} ${v.videoHeight||9}`);
+  const area=el(c,'g',{});
+  for(const l of LINES)el(c,'polyline',{class:'ln',points:l.map(p=>p.join()).join(' ')});
+  const u=(v.videoWidth||1280)/1280;
+  if(mode){
+    if(S.calibration)for(const l of LINES){let seg=[];const flush=()=>{if(seg.length>1)el(o,'polyline',{points:seg.map(p=>p.join()).join(' '),fill:'none',stroke:'#ffe04a','stroke-width':2*u,opacity:.85});seg=[]};
+      for(let i=1;i<l.length;i++)for(let j=0;j<=10;j++){const p=toImg([l[i-1][0]+(l[i][0]-l[i-1][0])*j/10,l[i-1][1]+(l[i][1]-l[i-1][1])*j/10]);p&&Math.abs(p[0])<1e4&&Math.abs(p[1])<1e4?seg.push(p):flush()}flush()}
+    S.landmarks.forEach(([n,x,y],i)=>{const k=key(x,y),m=el(c,'circle',{class:`mark ${pts.has(k)?'done':''} ${sel==k?'sel':''}`,cx:x,cy:y,r:.38,tabindex:0,role:'button','aria-label':n});el(m,'title',{},n);
+      const pick=()=>{sel=k;say(`映像の中で「${n}」をクリックしてください`);draw()};m.onclick=pick;m.onkeydown=e=>{if(e.key=='Enter'||e.key==' '){e.preventDefault();pick()}};
+      const p=pts.get(k);if(p){el(o,'circle',{cx:p[0],cy:p[1],r:6*u,fill:'none',stroke:'#ff4d2e','stroke-width':2.5*u});el(o,'text',{x:p[0]+9*u,y:p[1]-7*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke','font-size':15*u},n)}});
+    return}
+  const t=v.currentTime,now=tracks().map(k=>[k,at(k,t)]).filter(q=>q[1]),me=now.find(q=>q[0].id==focus);
+  let near=null;if(me)for(const q of now)if(q[0].team!=me[0].team){const d=Math.hypot(q[1][0]-me[1][0],q[1][1]-me[1][1]);if(!near||d<near[2])near=[...q,d]}
+  $('share').hidden=!space;
+  if(space){const n=[0,0],X=half?14:28,h=.5;  // 最も近い選手のチームで塗る。速さや向きは考慮しない
+    if(new Set(now.map(q=>q[0].team)).size==2){
+      for(let y=0;y<15;y+=h){let from=0,cur=null;for(let x=0;x<=X;x+=h){let w=null,b=1e9;if(x<X)for(const[k,p]of now){const d=(p[0]-x-h/2)**2+(p[1]-y-h/2)**2;if(d<b){b=d;w=k.team}}
+        if(w!=null)n[w]++;if(w!==cur){if(cur!=null)el(area,'rect',{x:from,y,width:x-from,height:h,fill:`var(--${cur?'b':'a'})`,opacity:.22});from=x;cur=w}}}
+      const a=Math.round(100*n[0]/(n[0]+n[1]));$('share').textContent=`支配エリア A ${a}% / B ${100-a}%（最も近い選手で判定）`}
+    else $('share').textContent='両チームの選手が映っている場面で表示します'}
+  $('focus').hidden=focus==null;
+  if(focus!=null){$('gap').textContent=near?near[2].toFixed(1)+' m':'—';$('who').textContent=`軌跡 ${focus} の速さ`;
+    const k=me&&me[0],a=k&&at(k,t-.25),b=k&&at(k,t+.25);$('speed').textContent=a&&b?(Math.hypot(b[0]-a[0],b[1]-a[1])/.5).toFixed(1)+' m/秒':'—'}
+  if(near){const[a,b]=[me[1],near[1]];el(c,'line',{x1:a[0],y1:a[1],x2:b[0],y2:b[1],stroke:'var(--fg)','stroke-width':.1});
+    const p=S.calibration&&toImg(a),q=S.calibration&&toImg(b);if(p&&q){el(o,'line',{x1:p[0],y1:p[1],x2:q[0],y2:q[1],stroke:'#fff','stroke-width':3*u});el(o,'text',{x:(p[0]+q[0])/2,y:(p[1]+q[1])/2-10*u,'text-anchor':'middle','font-size':24*u,'font-weight':600,fill:'#fff',stroke:'#000','stroke-width':4*u,'paint-order':'stroke'},near[2].toFixed(1)+' m')}}
+  for(const[k,p]of now){const dim=me&&k!=me[0]&&k!=near?.[0]?.25:1,col=`var(--${k.team?'b':'a'})`;
+    const tr=k.points.filter(q=>q[0]<=t&&q[0]>t-2).map(q=>q[1]+','+q[2]);
+    el(c,'polyline',{points:[...tr,p.join()].join(' '),fill:'none',stroke:col,'stroke-width':.12,opacity:.5*dim});
+    const g=el(c,'g',{class:'dot',opacity:dim});g.dataset.id=k.id;el(g,'circle',{cx:p[0],cy:p[1],r:.45,fill:col});el(g,'text',{x:p[0],y:p[1]+.2,'text-anchor':'middle','font-size':.55,'font-weight':600,fill:'var(--on)'},k.id);
+    const q=S.calibration&&toImg(p);if(q){el(o,'ellipse',{cx:q[0],cy:q[1],rx:24*u,ry:8*u,opacity:dim,fill:'none',stroke:k.team?'#ff8a55':'#5aa2ff','stroke-width':3*u});el(o,'text',{x:q[0],y:q[1]+26*u,'text-anchor':'middle','font-size':17*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke'},k.id)}}
+}
+function stats(){const box=$('stats');box.replaceChildren();if(!S.result||mode)return;
+  const tb=document.createElement('table');tb.innerHTML='<tr><th>軌跡</th><th>チーム</th><th>移動距離</th><th>追跡時間</th><th>平均速度</th></tr>';
+  for(const k of S.result.tracks){const d=k.seconds??k.points.at(-1)[0]-k.points[0][0],r=tb.insertRow();if(k.team<0)r.className='off';
+    const f=document.createElement("button");f.textContent=k.id;f.title="注目する";f.onclick=()=>{focus=focus==k.id?null:k.id;draw()};r.insertCell().append(f);const b=document.createElement('button');b.textContent=['A','B','除外'][k.team<0?2:k.team];b.className=k.team<0?'':'t'+k.team;b.title='クリックで A → B → 除外';
+    b.onclick=async()=>{try{k.team=(await api('/api/team',{id:k.id,team:k.team==1?-1:k.team+1})).team;stats();draw()}catch(e){say(e.message,1)}};r.insertCell().append(b);
+    r.insertCell().textContent=k.distance.toFixed(1)+' m';r.insertCell().textContent=d.toFixed(1)+' 秒';r.insertCell().textContent=d?(k.distance/d).toFixed(1)+' m/秒':'—'}
+  box.append(tb)}
+function buttons(){$('run').disabled=S.job.running||mode||!S.calibration;$('calib').disabled=S.job.running;$('calib').textContent=mode?'位置合わせを終える':'コートの位置合わせ';document.body.className=mode?'calib':'';v.controls=!mode}
+function render(){buttons();draw();stats()}
+const status=()=>say(!S.calibration?'まず「コートの位置合わせ」を押してください':!S.result?`位置合わせ済み（誤差 ${(S.calibration.error*100).toFixed(0)} cm）。「解析する」を押してください`:`軌跡 ${S.result.tracks.length} 本。選手の点を押すと、最も近い相手との距離が出ます。同じ人が途中で別の番号になることがあります`);
+$('calib').onclick=()=>{mode=!mode;sel=null;if(mode){v.pause();say('右のコート図で目印を選び、映像の同じ場所をクリックします（4点以上）')}else status();render()};
+$('over').onclick=async e=>{if(!mode)return;if(!sel)return say('先に右のコート図で目印を選んでください',1);
+  const p=new DOMPoint(e.clientX,e.clientY).matrixTransform($('over').getScreenCTM().inverse());pts.set(sel,[p.x,p.y]);sel=null;
+  if(pts.size>=4)try{S.calibration=await api('/api/calibrate',{image:[...pts.values()],court:[...pts.keys()].map(k=>k.split(',').map(Number))});S.result=null;say(`${pts.size}点、誤差 ${(S.calibration.error*100).toFixed(0)} cm。黄色の線が実際のラインに重なれば完了です`)}catch(e){say(e.message,1)}
+  else say(`あと${4-pts.size}点選んでください`);render()};
+// 再生中は毎フレーム描き直すので、個々の点ではなくコート全体で受ける
+$('court').onpointerdown=e=>{if(mode)return;const g=e.target.closest('.dot');focus=g?+g.dataset.id==focus?null:+g.dataset.id:null;draw()};
+$('space').onclick=()=>{space=!space;$('space').setAttribute('aria-pressed',space);draw()};
+$('half').onclick=()=>{half=!half;draw()};
+$('run').onclick=async()=>{try{S.job=await api('/api/analyze',{detector:$('det').value});S.job.running=true;buttons();poll()}catch(e){say(e.message,1)}};
+async function poll(){try{const j=await api('/api/job');if(j.running){say(`解析中… ${Math.round(j.progress*100)}%`);return setTimeout(poll,500)}await load();if(j.error)say('解析に失敗しました: '+j.error,1)}catch(e){say(e.message,1)}}
+async function load(){S=await api('/api/state');$('name').textContent=S.name;pts=new Map(S.court.map((c,i)=>[key(...c),S.image[i]]));half=!S.court.some(c=>c[0]>14);status();render();if(S.job.running)poll()}
+v.onloadedmetadata=()=>S&&draw();v.onseeked=()=>S&&!mode&&draw();
+(function tick(){if(S&&!mode&&!v.paused)draw();requestAnimationFrame(tick)})();
+load().catch(e=>say(e.message,1));
+</script></html>
