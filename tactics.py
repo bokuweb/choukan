@@ -1,4 +1,4 @@
-"""スクリーンと、選手別・チーム別のスタッツ。
+"""スクリーン、攻撃ごとのまとめ、選手別・チーム別のスタッツ。
 
 どちらも保存せず、軌跡・保持者・シュートから毎回求めるので、番号やチームの手修正に追従する。
 """
@@ -16,6 +16,10 @@ LONG = 3.0       # 秒。これより短い軌跡は使わない
 SETTLED = 1.0    # 秒。これだけ持っていれば、リバウンドの競り合いは終わったとみなす
 BESIDE = 1.5     # m。止まった味方の、すぐ横を抜けたとみなす間隔
 OPENED = 1.5     # m。壁で遅れた守る人との間隔が、これだけ開く
+BRIEF = 2.5      # 秒。シュートもパスもなくこれより短い保持は、こぼれ球や、再開前に相手へ渡すチェックボールとみなす
+GRAB = 0.5       # 秒。相手がリバウンドを取ったとみなす保持
+PAUSE = 10.0     # 秒。同じチームが続けて持っても、これだけ空けば別の攻撃とみなす
+LOST = 3.0       # 秒。この間に相手が持てば、ボールを失ったとみなす
 MARK = 3.0       # m。守る人が、ボールを持つ人についている距離
 
 
@@ -142,6 +146,61 @@ def overtakes(ball, mate, start, end):
 def result(shot):
     """手で記録した成否を優先し、なければ推定を使う。"""
     return shot["mark"] or shot["guess"]
+
+
+def attacks(tracks, possession, shots, screens):
+    """1チームが続けてボールを持った区間。攻撃側のリバウンドのあとは同じ攻撃とし、得点が入れば終わる。
+
+    end は、決まれば made、最後のシュートを外せば miss、成否が分からなければ unknown、打たずに相手へ渡れば lost、止まれば stop。
+    """
+    team = {k["id"]: k["team"] for k in tracks if k["team"] >= 0}
+    events = [(h["start"], h["end"], h["id"], None) for h in possession["holds"]] + [(s["t"], s["end"], s["id"], s) for s in shots]
+    out = []
+    for start, end, id, shot in sorted(events, key=lambda e: (e[0], e[3] is not None)):
+        side = team.get(id, out[-1]["team"] if out and shot else None)
+        if side is None:
+            continue
+        if not out or out[-1]["team"] != side or out[-1]["over"]:
+            out.append({"team": side, "start": start, "until": end, "held": 0.0, "shots": [], "over": False})
+        a = out[-1]
+        a["until"] = max(a["until"], end)
+        if shot:
+            a["shots"].append(shot)
+            a["over"] = result(shot) == "made"
+        else:
+            a["held"] += end - start
+    whole = []
+    for a in out:
+        passed = any(m["kind"] == "pass" and team.get(m["from"]) == a["team"] and a["start"] <= m["t"] <= a["until"] for m in possession["moves"])
+        last = whole[-1] if whole else None
+        if not a["shots"] and not passed and a["held"] < BRIEF:
+            if last and last["team"] != a["team"] and last["shots"] and a["held"] >= GRAB:
+                last["over"] = True  # 外したあとに相手が取ったので、次に持っても新しい攻撃
+            continue
+        if last and last["team"] == a["team"] and not last["over"] and a["start"] - last["until"] <= PAUSE:
+            last.update(until=max(last["until"], a["until"]), held=last["held"] + a["held"], shots=last["shots"] + a["shots"], over=a["over"])
+        else:
+            whole.append(a)
+    done = []
+    for n, a in enumerate(whole):
+        rival = next((b for b in whole[n + 1:n + 2] if b["team"] != a["team"] and b["start"] - a["until"] <= LOST), None)
+        end = {"made": "made", "miss": "miss", None: "unknown"}[result(a["shots"][-1])] if a["shots"] else "lost" if rival else "stop"
+        inside = lambda t: a["start"] <= t <= a["until"]
+        done.append({"team": a["team"], "t": round(a["start"], 2), "end": round(a["until"], 2), "result": end,
+                     "points": sum(s["points"] for s in a["shots"] if result(s) == "made"), "tries": len(a["shots"]),
+                     "auto": any(not s["mark"] for s in a["shots"]),
+                     "passes": sum(m["kind"] == "pass" and team.get(m["from"]) == a["team"] and inside(m["t"]) for m in possession["moves"]),
+                     "screens": sum(team.get(s["by"]) == a["team"] and inside(s["t"]) for s in screens)})
+    return done
+
+
+def links(moves):
+    """味方どうしのパスの本数 [出した人, 受けた人, 本数] を、多い順に"""
+    count = {}
+    for m in moves:
+        if m["kind"] == "pass":
+            count[m["from"], m["to"]] = count.get((m["from"], m["to"]), 0) + 1
+    return [[a, b, n] for (a, b), n in sorted(count.items(), key=lambda c: (-c[1], c[0]))]
 
 
 def stats(tracks, possession, shots, screens):

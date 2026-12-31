@@ -51,6 +51,36 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(tactics.screens(still, HOLD), [])
 
 
+class AttackTest(unittest.TestCase):
+    tracks = [track(id, team, lambda t: (1, 1)) for id, team in ((1, 0), (2, 0), (3, 1), (4, 1), (9, -1))]
+
+    def find(self, holds, shots=(), moves=()):
+        shots = [{"t": t, "end": t + .8, "id": id, "points": 2, "mark": None, "guess": guess} for t, id, guess in shots]
+        found = {"holds": [{"id": id, "start": a, "end": b} for id, a, b in holds], "moves": [{"from": a, "to": b, "t": t, "end": t + .5, "kind": "pass"} for a, b, t in moves]}
+        return [(a["team"], a["t"], a["result"], a["points"], a["passes"]) for a in tactics.attacks(self.tracks, found, shots, [])]
+
+    def test_made_shot_ends_the_attack(self):
+        got = self.find([(1, 0, 3), (2, 3.5, 5), (2, 6.5, 6.8), (3, 8, 12)], [(5, 2, "made")], [(1, 2, 3)])
+        self.assertEqual(got, [(0, 0, "made", 2, 1), (1, 8, "stop", 0, 0)])
+
+    def test_offensive_rebound_continues(self):
+        got = self.find([(1, 0, 3), (2, 4.5, 6), (3, 8, 12)], [(3, 1, "miss"), (6, 2, None)])
+        self.assertEqual(got, [(0, 0, "unknown", 0, 0), (1, 8, "stop", 0, 0)])
+
+    def test_brief_defensive_rebound_splits_attacks(self):
+        got = self.find([(1, 0, 3), (3, 4.5, 5.5), (1, 6.5, 10)], [(3, 1, "miss")])
+        self.assertEqual(got, [(0, 0, "miss", 0, 0), (0, 6.5, "stop", 0, 0)])
+        self.assertEqual(len(self.find([(1, 0, 3), (3, 4.5, 4.6), (1, 6.5, 10)], [(3, 1, "miss")])), 1)  # 触れただけ
+
+    def test_check_ball_is_not_an_attack(self):
+        # 3は守る側。再開のため1へ渡す
+        self.assertEqual(self.find([(3, 0, 1.5), (1, 2, 6), (3, 7, 10)]), [(0, 2, "lost", 0, 0), (1, 7, "stop", 0, 0)])
+
+    def test_links(self):
+        moves = [{"from": a, "to": b, "kind": k} for a, b, k in ((1, 2, "pass"), (2, 1, "pass"), (1, 2, "pass"), (2, 3, "turnover"))]
+        self.assertEqual(tactics.links(moves), [[1, 2, 2], [2, 1, 1]])
+
+
 class StatsTest(unittest.TestCase):
     tracks = [track(id, team, lambda t: (1, 1)) for id, team in ((1, 0), (2, 0), (3, 1), (9, -1))]
     possession = {"holds": [{"id": 1, "start": 0, "end": 2}, {"id": 2, "start": 2.5, "end": 3.5}, {"id": 3, "start": 5, "end": 6}],

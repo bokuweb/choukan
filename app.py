@@ -74,7 +74,7 @@ def derived():
     """保持・パス・シュート・スクリーン・スタッツは保存せず、手で直した後の軌跡から毎回求める。"""
     result = project["result"]
     if not result:
-        return {"possession": None, "shots": [], "screens": [], "stats": None}
+        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None}
     marks = result.get("marks", {})
     # 人が「シュートではない」とした飛球は、パスとして扱う
     flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
@@ -82,7 +82,8 @@ def derived():
     shooters = found.pop("shooters")
     shots = flight.shots(flights, result["tracks"], marks, pl.HOOPS, shooters, project["half"])
     screens = tactics.screens(result["tracks"], found["holds"], shots)
-    return {"possession": found, "shots": shots, "screens": screens, "stats": tactics.stats(result["tracks"], found, shots, screens)}
+    return {"possession": found, "shots": shots, "screens": screens, "attacks": tactics.attacks(result["tracks"], found, shots, screens),
+            "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens)}
 
 
 @app.get("/")
