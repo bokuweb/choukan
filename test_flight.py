@@ -23,14 +23,34 @@ def toward(x0, y0, x1, y1, seconds, **k):
     return arc(x0, y0, (x1 - x0) / METER / seconds, (y0 - y1) / METER / seconds + 4.9 * seconds, **k)
 
 
-def run(blobs, people=(SHOOTER,)):
+def run(blobs, people=(SHOOTER,), nets=None):
     times = [i / 10 for i in range(60)]
-    return flight.flights(sorted(blobs), times, [list(people)] * 60, [[(4.0, 7.0 + i) for i in range(len(people))]] * 60, [RIM], SIZE)
+    return flight.flights(sorted(blobs), times, [list(people)] * 60, [[(4.0, 7.0 + i) for i in range(len(people))]] * 60, [RIM], SIZE, nets)
+
+
+def nets(shaking, end=6.0):
+    """shaking の間だけネットの部分にボールが見える映像"""
+    n = flight.Nets([RIM], 1)
+    for i in range(round(end * 30)):
+        frame = np.full((400, 900, 3), 120, np.uint8)
+        if shaking[0] <= i / 30 <= shaking[1]:
+            cv2.circle(frame, (724, 245), 6, (40, 140, 230), -1)
+        n.add(i / 30, frame)
+    return n
 
 
 class FlightTest(unittest.TestCase):
     def test_shot_reaches_rim(self):
         self.assertEqual([f["hoop"] for f in run(toward(500, 320, 724, 232, 1.0, n=18))], [0])
+
+    def test_long_shot_split_in_two_arcs_starts_at_release(self):
+        # 遠くからのシュートは空気抵抗と遠近で減速して見え、リングの手前で放物線が2つに分かれる(実際の映像の動き)
+        place = lambda t: (RIM[0] + (6.38 - 6.6 * t + t ** 2) * METER, RIM[1] - (-.75 + 8.6 * t - 7.5 * t ** 2 + 1.05 * t ** 3) * METER)
+        shot = [(1 + i / 30, *place(i / 30)) for i in range(40)]
+        x, y = shot[0][1:]
+        found = run(shot, ((x - 15, y + 5, x + 15, y + 95),))
+        self.assertEqual(len(found), 2)
+        self.assertEqual([f["start"] for f in found if f["hoop"] is not None], [1.0])
 
     def test_pass_crossing_in_front_of_rim_is_not_shot(self):
         catcher = (930, 250, 970, 400)
@@ -69,6 +89,27 @@ class FlightTest(unittest.TestCase):
         beside = arc(724, 222, .4, 4.5, t0=t + .05, n=22)  # 高く弾んで輪のすぐ外へ落ちる
         self.assertEqual(run(shot + beside)[0]["guess"], "miss")
         self.assertIsNone(run(shot)[0]["guess"])  # 見失ったときは決めつけない
+
+    def test_short_shot_under_the_rim(self):
+        near = (690, 270, 720, 360)
+        tip = [(1.0 + i / 30, 712 + i, 236 - 3 * i if i < 4 else 224 + 2 * i) for i in range(8)]  # 弧とは言えない短い動き
+        found = run(tip, people=(near,))
+        self.assertEqual([f["hoop"] for f in found], [0])
+        self.assertEqual([f["hoop"] for f in run([(t, x, y + 40) for t, x, y in tip], people=(near,)) if f["hoop"] is not None], [])  # リングより低い
+        shot = toward(500, 320, 724, 232, 1)
+        late = [(t + 2.0, x, y) for t, x, y in tip]
+        self.assertEqual(sum(f["hoop"] is not None for f in run(shot + late, people=(SHOOTER, near))), 1)  # こぼれ球
+
+    def test_net_decides_when_the_ball_is_lost(self):
+        shot = toward(500, 320, 724, 232, 1)
+        end = run(shot)[0]["end"]
+        guess = lambda *a, extra=(), **k: run(shot + list(extra), nets=nets(*a, **k))[0]["guess"]
+        self.assertEqual(guess((end + .1, end + .5)), "made")
+        self.assertEqual(guess((9, 9)), "miss")                          # 揺れなかった
+        self.assertIsNone(guess((end + .1, end + .27)))                  # 手前を横切っただけかもしれない
+        self.assertIsNone(guess((9, 9), end=end + .5))                   # 見届ける前に映像が終わった
+        away = arc(724, 226, 2.5, 1, t0=2.1, n=14)
+        self.assertEqual(guess((end + .4, end + .8), extra=away), "made")  # 弾んでから入った
 
     def test_player_box_containing_rim_is_ignored(self):
         shot, goal = toward(500, 320, 724, 232, 1.0, n=20), (690, 200, 760, 300)

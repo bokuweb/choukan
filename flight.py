@@ -14,6 +14,7 @@ import ball
 BALL = 0.24        # ボールの直径(m)
 SPAN = 0.15        # 秒。前後これだけ離れたコマと比べる
 GAP = 0.25         # 秒。体やゴールに隠れて途切れてもつなぐ時間
+SHAKEN, STILL = 0.2, 0.15  # 秒。ネットがこれ以上揺れたら成功、これ以下なら失敗
 NEAR_RIM = 1.2     # m。リングからこの距離で飛行が終わればシュートとみなす
 THREE, CORNER = 6.75, 6.6  # 3ポイントラインの半径と、コーナーでの中心線からの距離(FIBA)
 
@@ -46,6 +47,43 @@ class Blobs:
         for (_, _, w, h, area), (x, y) in zip(stats[1:], centers[1:]):
             if area >= .25 * s * s and max(w, h) <= 4 * s and min(w, h) >= .4 * s and area >= .4 * w * h:
                 self.found.append((t, float(x), float(y)))
+
+
+class Nets:
+    """リングごとに、ネットの部分の小さな画像を残す。ボールが通るとネットが揺れるので、ボールを見失っても成否が分かる。"""
+
+    def __init__(self, hoops, scale):
+        self.times, self.views = [], {n: [] for *_, n in hoops}
+        self.boxes = {n: [max(int(v * scale), 0) for v in (y + .3 * r, y + 2.3 * r + 1 / scale, x - 1.3 * r, x + 1.3 * r + 1 / scale)] for x, y, r, n in hoops}
+
+    def add(self, t, frame):
+        self.times.append(t)
+        for n, (top, bottom, left, right) in self.boxes.items():
+            self.views[n].append(frame[top:bottom, left:right].copy())
+
+    def shaken(self, n, start, end, limit):
+        """打つ前と比べてネットの見え方が変わっていた秒数。映像が途中で終わり、まだ決められなければ None。"""
+        t = np.array(self.times)
+        before, after = np.flatnonzero((t >= start - 1) & (t <= start + .2)), np.flatnonzero((t >= end - .3) & (t <= limit))
+        if len(before) < 5 or len(after) < 5 or not self.views[n][0].size:
+            return None
+        still = np.median([self.views[n][i] for i in before], axis=0)
+        changed = [(np.abs(self.views[n][i] - still).max(-1) > 30).mean() >= .1 for i in after]
+        seconds = sum(changed) * (t[after[-1]] - t[after[0]]) / (len(after) - 1)
+        return seconds if t[-1] >= limit or seconds >= SHAKEN else None
+
+
+def outcome(shot, later, blobs, rim, meter, nets):
+    """成否の推定。ネットの揺れを最も信用し、どちらとも言えなければ None。"""
+    again = next((f["start"] for f in later if f["hoop"] == rim[3]), math.inf)
+    shaken = nets.shaken(rim[3], shot["start"], shot["end"], min(shot["end"] + 2.0, again)) if nets else None
+    if shaken is not None and shaken >= SHAKEN:
+        return "made"
+    # リングで弾み、上から落ちてきたボールはネットを通っていない
+    over = {(p[0], p[1]) for g in later if g["path"][0][2] < rim[1] + .3 * meter for p in g["path"]}
+    if dropped([b for b in blobs if (round(float(b[0]), 3), round(float(b[1]), 1)) not in over], shot["end"], rim, meter):
+        return "made" if shaken is None or shaken > STILL else None
+    return "miss" if bounced(shot, later, rim, meter) or (shaken is not None and shaken <= STILL) else None
 
 
 def outside_people(blobs, times, people, hoops=()):
@@ -178,7 +216,43 @@ def bounced(shot, later, rim, meter):
     return False
 
 
-def flights(blobs, times, people, feet, hoops, size):
+def close_shots(out, blobs, rim, meter, people, feet, frame):
+    """ゴール下のシュートは弧が短く、放物線では拾えないことがある。直前のシュートのこぼれ球でないのに、ボールがリングの脇に上がっていればシュートとする。"""
+    groups = []
+    for t, x, y in blobs:
+        if abs(x - rim[0]) < .9 * meter and -1.3 * meter < y - rim[1] < .3 * meter:
+            if groups and t - groups[-1][-1][0] < .5:
+                groups[-1].append((t, x, y))
+            else:
+                groups.append([(t, x, y)])
+    for g in groups:
+        (t, x, y), end = g[0], min(g[-1][0], g[0][0] + .6)
+        if len(g) < 4 or min(p[2] for p in g) > rim[1] + .2 * meter or any(f["hoop"] is not None and f["start"] - .3 <= g[len(g) // 2][0] <= f["end"] + 2.5 for f in out):
+            continue
+        same = next((f for f in out if f["start"] - .15 <= t <= f["end"] and f["from"] and t - f["start"] <= .8), None)
+        if same:
+            if abs(same["path"][0][1] - rim[0]) <= 1.5 * meter:
+                same["hoop"] = rim[3]
+            continue
+        if abs(g[-1][1] - x) > 1.2 * meter:
+            continue  # 前を横切るパス
+        # 打った人は、直前にボールの下にいた人から選ぶ
+        n = frame(t - .3)
+        below = sorted((math.dist((x, y), ((b[0] + b[2]) / 2, b[1])), i) for i, b in enumerate(people[n]))
+        begin = [[round(float(v), 3) for v in feet[n][i]] for d, i in below[:3] if d <= 2.5 * meter]
+        if begin:
+            out.append({"start": round(float(t), 3), "end": round(float(end), 3), "hoop": rim[3], "from": begin, "to": [],
+                        "path": [[round(float(v), r) for v, r in zip(p, (3, 1, 1))] for p in g if p[0] <= end]})
+
+
+def falls_past(path, rim, meter):
+    """リングに触れず、すぐ横を上から落ちたか(エアボール)。"""
+    if min(p[2] for p in path) > rim[1] - .3 * meter:
+        return False
+    return any(a[2] < rim[1] <= b[2] and abs((a[1] + b[1]) / 2 - rim[0]) <= .8 * meter for a, b in zip(path, path[1:]))
+
+
+def flights(blobs, times, people, feet, hoops, size, nets=None):
     """保存する形。from/to は、放した時と受けた時に手が届く人の足元(m)。hoop はシュートのとき何番のリングか。"""
     meter, out = size / BALL, []
     frame = lambda t: int(np.abs(np.array(times) - t).argmin())
@@ -189,10 +263,12 @@ def flights(blobs, times, people, feet, hoops, size):
         begin, hoop = reach(*a[0][1:], people[i], feet[i]), None
         for hx, hy, _, n in hoops:
             # リング付近は見失いやすいので、途切れたときだけ少し先まで延ばす。通り過ぎるパスは終点が遠くなる
-            tail = [at(curve, s) for s in np.arange(end - start - .1, end - start + (.4 if lost else .01), .02)]
+            # リングの上で放物線が2つに分かれることもあるので、上から落ちてくる途中なら、見えていても延ばす
+            falling = a[-1][2] < hy and np.polyval(np.polyder(curve[1]), end - start) > 0
+            tail = [at(curve, s) for s in np.arange(end - start - .1, end - start + (.4 if lost or falling else .01), .02)]
             # リングより低い所へ来るのは、ゴール下へのパス
             tail = min((math.dist(p, (hx, hy)) for p in tail if p[1] <= hy + .2 * meter), default=math.inf)
-            if begin and tail <= NEAR_RIM * meter:
+            if begin and (tail <= NEAR_RIM * meter or falls_past(a, (hx, hy), meter)):
                 hoop = n
         last = next((f for f in reversed(out) if f["hoop"] is not None), None)
         if hoop is not None and last and start - last["end"] <= 1.5 and math.dist(a[0][1:], next(h for h in hoops if h[3] == hoop)[:2]) <= NEAR_RIM * meter:
@@ -200,14 +276,14 @@ def flights(blobs, times, people, feet, hoops, size):
         out.append({"start": round(float(start), 3), "end": round(float(end), 3), "hoop": hoop, "from": begin,
                     "to": reach(*a[-1][1:], people[j], feet[j]),
                     "path": [[round(float(v), r) for v, r in zip(p, (3, 1, 1))] for p in a]})
+    for h in hoops:
+        close_shots(out, blobs, h, meter, people, feet, frame)
+    out.sort(key=lambda f: f["start"])
     for i, f in enumerate(out):
         rim = next((h for h in hoops if h[3] == f["hoop"]), None)
         if rim:
             f["by"] = release(f["start"], *f["path"][0][1:], times, people, feet, meter)
-            # リングで弾み、上から落ちてきたボールはネットを通っていない
-            over = {(p[0], p[1]) for g in out[i + 1:] if g["path"][0][2] < rim[1] + .3 * meter for p in g["path"]}
-            below = [b for b in blobs if (round(float(b[0]), 3), round(float(b[1]), 1)) not in over]
-            f["guess"] = "made" if dropped(below, f["end"], rim, meter) else "miss" if bounced(f, out[i + 1:], rim, meter) else None
+            f["guess"] = outcome(f, out[i + 1:], blobs, rim, meter, nets)
     return out
 
 

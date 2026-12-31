@@ -10,6 +10,7 @@ from scipy.optimize import linear_sum_assignment
 
 import ball
 import flight
+import jersey
 
 LENGTH, WIDTH = 28.0, 15.0  # FIBA (m)。原点は左エンドラインの奥の角
 HALF = 11.0  # 3x3のハーフコートの奥行き(m)。リングは左の1つだけ
@@ -186,8 +187,8 @@ class Tracker:
         self.color_unit, self.color_cap, self.memory, self.gate, self.blend = color_unit, color_cap, memory, gate, blend
         self.max_gap, self.tracks, self.active = max_gap, [], []
 
-    def update(self, t, points, colors, looks=None):
-        looks = looks or [None] * len(points)
+    def update(self, t, points, colors, looks=None, numbers=None):
+        looks, numbers = looks or [None] * len(points), numbers or [None] * len(points)
         self.active = [k for k in self.active if t - k["t"][-1] <= self.max_gap]
         free = set(range(len(points)))
         if self.active and points:
@@ -211,20 +212,21 @@ class Tracker:
                         v = (points[j] - k["p"][-1]) / dt
                         v *= min(1, 9 / max(np.linalg.norm(v), 1e-6))
                         k["v"] = (1 - self.blend) * k["v"] + self.blend * v
-                    self._add(k, t, points[j], colors[j], looks[j])
+                    self._add(k, t, points[j], colors[j], looks[j], numbers[j])
                     free.discard(j)
         for j in free:
-            k = {"t": [], "p": [], "c": [], "f": [], "v": np.zeros(2)}
-            self._add(k, t, points[j], colors[j], looks[j])
+            k = {"t": [], "p": [], "c": [], "f": [], "n": [], "v": np.zeros(2)}
+            self._add(k, t, points[j], colors[j], looks[j], numbers[j])
             self.tracks.append(k)
             self.active.append(k)
 
     @staticmethod
-    def _add(k, t, p, c, f):
+    def _add(k, t, p, c, f, n):
         k["t"].append(t)
         k["p"].append(p)
         k["c"].append(c)
         k["f"].append(f)
+        k["n"].append(n)
 
 
 def smooth(t, p, window=0.5):
@@ -240,7 +242,7 @@ def smooth(t, p, window=0.5):
 def split_teams(tracks, step=0.5):
     """服の色で2チームに分ける。審判や控えなど、どちらでもない人は -1。
 
-    色の組の決め方は、同じ時刻に映る両チームの人数がそろうものを選ぶ。
+    色の組の決め方は、同じ時刻に映る両チームの人数がそろうものを選ぶ。ずれを重く見ないと、審判を片方のチームに含めてしまう。
     """
     if len(tracks) < 2:
         return [0] * len(tracks)
@@ -256,26 +258,92 @@ def split_teams(tracks, step=0.5):
             for j in range(i + 1, n):
                 a, b = count[i], count[j]
                 rest = count.sum(axis=0) - a - b
-                score = float((2 * np.minimum(a, b) - np.abs(a - b) - .5 * rest).mean()) - .1 * n
+                score = float((2 * np.minimum(a, b) - 2 * np.abs(a - b) - .5 * rest).mean()) - .1 * n
                 if best is None or score > best[0]:
                     best = score, [{i: 0, j: 1}.get(int(v), -1) for v in labels.ravel()]
     return best[1]
 
 
-def pieces(track):
-    """見失った所で切り、つなぎ直しに使う特徴を付ける。重なった直後は別人を追っていることがあるため。"""
+
+
+class Shirts:
+    """同じ番号の相手選手と区別するため、この映像の両チームの服の色のどちらに近いかを見る。
+
+    チーム間の色の差は映像によって違うので、決まった基準では分けられない。
+    """
+
+    def __init__(self, tracks):
+        teams = split_teams(tracks) if len(tracks) > 1 else []
+        colors = [[c for k, team in zip(tracks, teams) if team == n for c in k["c"] if c is not None] for n in (0, 1)]
+        self.teams = [np.median(c, axis=0) for c in colors] if all(colors) else []
+
+    def side(self, color):
+        return min(range(len(self.teams)), key=lambda n: color_distance(self.teams[n], color), default=0)
+
+    def same(self, a, b):
+        return self.side(a) == self.side(b)
+
+
+def reading(n):
+    """読めた番号。読めなければ None。"""
+    if n is None:
+        return None
+    best = int(np.argmax(n[:jersey.NONE]))
+    return best if n[best] >= jersey.SURE else None
+
+
+def swaps(track, crowd, shirts, least=3):
+    """追っている相手が途中で入れ替わった所。読めた背番号か服の色が変わったら、その間で他の選手に最も近づいた時点とする。"""
+    runs = []
+    for i, n in enumerate(track["n"]):
+        n, c = reading(n), track["c"][i]
+        if n is None or c is None:
+            continue
+        who = n, shirts.side(c)
+        if runs and runs[-1]["who"] == who:
+            runs[-1]["count"] += 1
+            runs[-1]["last"] = i
+        else:
+            runs.append({"who": who, "count": 1, "first": i, "last": i})
+    steady = []
+    for run in runs:
+        if run["count"] < least:  # 読み違い
+            continue
+        if steady and steady[-1]["who"] == run["who"]:
+            steady[-1]["last"] = run["last"]
+        else:
+            steady.append(run)
+    cuts = []
+    for a, b in zip(steady, steady[1:]):
+        near = lambda i: min((math.dist(track["p"][i], p) for k, p in crowd[track["t"][i]] if k is not track), default=math.inf)
+        cuts.append(min(range(a["last"] + 1, b["first"] + 1), key=near))
+    return cuts
+
+
+def pieces(track, crowd, shirts):
+    """見失った所と、人が入れ替わった所で切り、つなぎ直しに使う特徴を付ける。重なった直後は別人を追っていることがあるため。"""
     t, p = np.array(track["t"]), np.array(track["p"])
     if len(t) < 2:
         return []
-    cuts = np.flatnonzero(np.diff(t) > 1.5 * np.median(np.diff(t))) + 1
+    cuts = sorted({*(np.flatnonzero(np.diff(t) > 1.5 * np.median(np.diff(t))) + 1).tolist(), *swaps(track, crowd, shirts)})
     out = []
     for i, j in zip([0, *cuts], [*cuts, len(t)]):
         if j - i < 2:
             continue
-        shirts, looks = ([v for v in track[key][i:j] if v is not None] for key in "cf")
-        out.append({"t": t[i:j], "p": p[i:j], "c": shirts, "shirt": np.median(shirts, axis=0) if shirts else None,
+        colors, looks = ([v for v in track[key][i:j] if v is not None] for key in "cf")
+        votes = np.zeros(jersey.NONE)
+        for n in track["n"][i:j]:
+            if reading(n) is not None:
+                votes[reading(n)] += 1
+        out.append({"t": t[i:j], "p": p[i:j], "c": colors, "shirt": np.median(colors, axis=0) if colors else None, "votes": votes,
                     "look": np.mean(looks, axis=0) if looks else None, "in": velocity(t[i:j] - t[i], p[i:j]), "out": velocity(t[j - 1] - t[i:j], p[i:j])})
     return out
+
+
+def number(votes, least=3):
+    """票の集まりから決めた背番号。決められなければ None。"""
+    best = int(votes.argmax())
+    return best if votes[best] >= least and votes[best] >= .6 * votes.sum() else None
 
 
 def velocity(away, p, window=0.5, limit=6.0):
@@ -290,16 +358,25 @@ def velocity(away, p, window=0.5, limit=6.0):
 
 def merge(a, b):
     """断片の集まりを1つにする。色は長さで重み付けした平均。"""
-    out = {"parts": sorted(a["parts"] + b["parts"], key=lambda k: k["t"][0])}
+    out = {"parts": sorted(a["parts"] + b["parts"], key=lambda k: k["t"][0]), "votes": a["votes"] + b["votes"]}
     for key in ("shirt", "look"):
         (x, m), (y, n) = a[key], b[key]
         out[key] = (y, n) if x is None else (x, m) if y is None else ((x * m + y * n) / (m + n), m + n)
     return out
 
 
-def misfit(a, b, overlap=0.3, reach=7.0, longest=5.0):
+def misfit(a, b, shirts, overlap=0.3, reach=7.0, longest=5.0):
     """2つの集まりが同じ人だとしたときの不自然さ。同じ時刻に両方が映っているなら別人。"""
     A, B = a["parts"], b["parts"]
+    na, nb = number(a["votes"]), number(b["votes"])
+    if None not in (na, nb):
+        if na != nb or not shirts.same(a["shirt"][0], b["shirt"][0]):
+            return math.inf
+        # 同じ番号と色なら、長く見失っていても同じ人。同時に2人映っていないことだけを確かめる
+        spans = sorted((k["t"][0], k["t"][-1], n) for n, g in enumerate((A, B)) for k in g)
+        if any(x != y and v < u - overlap for (_, u, x), (v, _, y) in zip(spans, spans[1:])):
+            return math.inf
+        return color_distance(a["shirt"][0], b["shirt"][0]) / 20 - 5
     if B[0]["t"][0] - A[-1]["t"][-1] > longest or A[0]["t"][0] - B[-1]["t"][-1] > longest:
         return math.inf
     order = sorted([(k["t"][0], 0, k) for k in A] + [(k["t"][0], 1, k) for k in B], key=lambda o: o[:2])
@@ -322,11 +399,15 @@ def misfit(a, b, overlap=0.3, reach=7.0, longest=5.0):
     return move + shirt + look
 
 
-def stitch(tracks, limit=6.0):
-    """軌跡をいったん断片に分け、動きと服の色が合う組から順に同じ人としてまとめる。"""
-    groups = {n: {"parts": [k], "shirt": (k["shirt"], len(k["t"])), "look": (k["look"], len(k["t"]))}
-              for n, k in enumerate(k for track in tracks for k in pieces(track))}
-    heap = [(cost, i, j) for i, j in itertools.combinations(groups, 2) if (cost := misfit(groups[i], groups[j])) <= limit]
+def group(part):
+    size = len(part["t"])
+    return {"parts": [part], "votes": part["votes"], "shirt": (part["shirt"], size), "look": (part["look"], size)}
+
+
+def join(groups, shirts, limit):
+    """動き・服の色・背番号が合う組から順に、同じ人としてまとめる。"""
+    groups = dict(enumerate(groups))
+    heap = [(cost, i, j) for i, j in itertools.combinations(groups, 2) if (cost := misfit(groups[i], groups[j], shirts)) <= limit]
     heapq.heapify(heap)
     new = len(groups)
     while heap:
@@ -335,15 +416,105 @@ def stitch(tracks, limit=6.0):
             continue
         joined = merge(groups.pop(i), groups.pop(j))
         for n, g in groups.items():
-            if (cost := misfit(g, joined)) <= limit:
+            if (cost := misfit(g, joined, shirts)) <= limit:
                 heapq.heappush(heap, (cost, n, new))
         groups[new] = joined
         new += 1
+    return list(groups.values())
+
+
+def same_player(groups, shirts, overlap=0.3):
+    """同じ番号・同じ服なのに分かれている集まりを1人にする。
+
+    別人の断片が混ざると、同時に2人映っていることになり join ではまとまらない。
+    重なる断片は、その番号がよく読めた方を残し、残りは持ち主を探し直すためにばらす。
+    """
+    out, done = [], set()
+    for i, a in enumerate(groups):
+        n = number(a["votes"])
+        if i in done:
+            continue
+        same = [k for k in range(i + 1, len(groups)) if n is not None and k not in done and number(groups[k]["votes"]) == n
+                and shirts.same(a["shirt"][0], groups[k]["shirt"][0])]
+        if not same:
+            out.append(a)
+            continue
+        done.update(same)
+        kept = []
+        for part in sorted((p for k in (i, *same) for p in groups[k]["parts"]), key=lambda p: (-p["votes"][n], -len(p["t"]))):
+            if all(min(part["t"][-1], k["t"][-1]) - max(part["t"][0], k["t"][0]) <= overlap for k in kept):
+                kept.append(part)
+            else:
+                out.append(group(part))
+        out.append(reduce(merge, map(group, kept)))
+    return out
+
+
+def fill(groups, shirts, regular=0.4, overlap=0.3, reach=7.0):
+    """番号の分からない断片の持ち主を、同じチームでその間に映っていない人が1人だけなら、その人に決める。"""
+    if not shirts.teams or not groups:
+        return groups
+    length = max(g["parts"][-1]["t"][-1] for g in groups) - min(g["parts"][0]["t"][0] for g in groups)
+    seconds = lambda g: sum(k["t"][-1] - k["t"][0] for k in g["parts"])
+    roster = [g for g in groups if number(g["votes"]) is not None and seconds(g) >= regular * length]
+    rest = [k for g in groups if not any(g is r for r in roster) for k in g["parts"]]
+    left = []
+
+    def fits(g, part):
+        """映っている時間が重ならず、前後の位置から走って間に合うか"""
+        for k in g["parts"]:
+            if min(part["t"][-1], k["t"][-1]) - max(part["t"][0], k["t"][0]) > overlap:
+                return False
+        before = max((k for k in g["parts"] if k["t"][0] <= part["t"][0]), key=lambda k: k["t"][0], default=None)
+        after = min((k for k in g["parts"] if k["t"][0] > part["t"][0]), key=lambda k: k["t"][0], default=None)
+        near = lambda a, b: math.dist(a["p"][-1], b["p"][0]) <= 1.2 + reach * max(b["t"][0] - a["t"][-1], 0)
+        return (before is None or near(before, part)) and (after is None or near(part, after))
+
+    for part in sorted(rest, key=lambda k: -len(k["t"])):
+        color, n, home = part["shirt"], number(part["votes"]), None
+        if color is not None and color_distance(color, shirts.teams[shirts.side(color)]) < 20:
+            mates = [i for i, g in enumerate(roster) if shirts.same(g["shirt"][0], color)]
+            free = [i for i in mates if fits(roster[i], part)]
+            if len(mates) >= 2 and len(free) == 1 and n in (None, number(roster[free[0]]["votes"])):
+                home = free[0]
+        if home is None:
+            left.append(part)
+        else:
+            roster[home] = merge(roster[home], group(part))
+    return roster + join([group(k) for k in left], shirts, 6.0)
+
+
+def single_digits(tracks):
+    """9が99に見えるような読み違いを直す。ゾロ目より1桁の方がずっと多く読めていれば、同じ番号とみなす。"""
+    seen = np.zeros(jersey.NONE)
+    for track in tracks:
+        for n in track["n"]:
+            if reading(n) is not None:
+                seen[reading(n)] += 1
+    twins = [n for n in range(1, 10) if seen[n] > 2 * seen[11 * n]]
+    for track in tracks:
+        for i, n in enumerate(track["n"]):
+            if n is not None:
+                n = track["n"][i] = np.array(n, float)
+                for d in twins:
+                    n[d], n[11 * d] = n[d] + n[11 * d], 0
+
+
+def stitch(tracks, limit=6.0):
+    """軌跡をいったん断片に分け、同じ人の断片をまとめ直す。"""
+    single_digits(tracks)
+    crowd = {}
+    for track in tracks:
+        for t, p in zip(track["t"], track["p"]):
+            crowd.setdefault(t, []).append((track, p))
+    shirts = Shirts(tracks)
+    groups = join([group(k) for track in tracks for k in pieces(track, crowd, shirts)], shirts, limit)
+    groups = fill(join(same_player(groups, shirts), shirts, limit), shirts)
     out = []
-    for group in groups.values():
-        parts = group["parts"]
+    for g in groups:
+        parts = g["parts"]
         t, first = np.unique(np.concatenate([k["t"] for k in parts]), return_index=True)
-        out.append({"t": t, "p": np.concatenate([k["p"] for k in parts])[first], "c": [c for k in parts for c in k["c"]]})
+        out.append({"t": t, "p": np.concatenate([k["p"] for k in parts])[first], "c": [c for k in parts for c in k["c"]], "number": number(g["votes"], 10)})  # 名前として見せるのは、十分に読めた番号だけ
     return sorted(out, key=lambda k: k["t"][0])
 
 
@@ -354,7 +525,7 @@ def path_length(t, p, max_gap=1.0):
 
 
 def build_tracks(frames, H, half=False, **options):
-    """frames: (時刻, 箱, 服の色, 色の分布) の列。検出と切り離してあるので、保存した検出で調整できる。"""
+    """frames: (時刻, 箱, 服の色, 色の分布, 背番号の確率) の列。検出と切り離してあるので、保存した検出で調整できる。"""
     tracker = Tracker(**options)
     for t, *seen in frames:
         found = [(foot(H, box), *rest) for box, *rest in zip(*seen)]
@@ -367,7 +538,7 @@ def build_tracks(frames, H, half=False, **options):
         p = smooth(t, np.array(k["p"]))
         gaps = np.diff(t)
         result.append({
-            "id": n, "team": team,
+            "id": n, "team": team, "name": "" if k["number"] is None else f"#{k['number']}",
             "distance": round(path_length(t, p), 2), "seconds": round(float(gaps[gaps <= 1.0].sum()), 2),
             "points": [[round(float(a), 3), round(float(x), 3), round(float(y), 3)] for a, (x, y) in zip(t, p)],
         })
@@ -383,9 +554,11 @@ def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x:
     frame_height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
     rims = hoops(H, (frame_width, frame_height), half)
     # 飛んでいるボールは、毎秒30コマ・幅1280px程度に抑えた映像で別に探す
+    reader = jersey.Reader()
     small, every = min(1.0, 1280 / frame_width), max(round(src_fps / 30), 1)
     size = max((r[2] for r in rims), default=0) / .225 * flight.BALL
     air = flight.Blobs(size * small, src_fps / every) if size * small >= 6 else None  # 小さすぎると雑音と区別できない
+    nets = flight.Nets(rims, small)
     i, next_t, duration = 0, 0.0, 0.0
     while cap.grab():
         t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000  # 可変フレームレート対応
@@ -399,21 +572,25 @@ def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x:
         if not ok:
             continue
         if chase:
-            air.add(t, frame if small == 1 else cv2.resize(frame, None, fx=small, fy=small, interpolation=cv2.INTER_AREA))
+            reduced = frame if small == 1 else cv2.resize(frame, None, fx=small, fy=small, interpolation=cv2.INTER_AREA)
+            air.add(t, reduced)
+            nets.add(t, reduced)
         if not due:
             continue
         next_t = max(next_t + 1 / fps, t)
         boxes, found = detect(frame)
         balls.append((t, found))
         on_boxes(t, boxes)
-        seen.append((t, boxes, [shirt_color(frame, b) for b in boxes], [look(frame, b) for b in boxes]))
+        seen.append((t, boxes, [shirt_color(frame, b) for b in boxes], [look(frame, b) for b in boxes], [reader.add(jersey.torso(frame, b)) if on_court(foot(H, b), half) else None for b in boxes]))
         progress(min(i / total, 1))
     cap.release()
+    read = reader.finish()
+    seen = [(*rest, [None if n is None else read[n] for n in numbers]) for *rest, numbers in seen]
     people = [boxes for _, boxes, *_ in seen]
     feet = [[foot(H, b) for b in boxes] for boxes in people]
     flying = []
     if air is not None and seen:
         blobs = [(t, x / small, y / small) for t, x, y in air.finish()]
-        flying = flight.flights(blobs, [t for t, *_ in seen], people, feet, rims, size)
+        flying = flight.flights(blobs, [t for t, *_ in seen], people, feet, rims, size, nets)
     return {"duration": duration, "detector": detector, "tracks": build_tracks(seen, H, half), "hoops": rims, "flights": flying,
             "ball": ball.locate(balls, people, feet, frame_width, flying)}

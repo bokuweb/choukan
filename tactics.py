@@ -1,0 +1,164 @@
+"""スクリーンと、選手別・チーム別のスタッツ。
+
+どちらも保存せず、軌跡・保持者・シュートから毎回求めるので、番号やチームの手修正に追従する。
+"""
+import bisect
+import math
+
+STEP = 0.1       # 秒。判定の刻み
+TOUCH = 1.2      # m。スクリーナーと守る人の間隔
+STILL = 1.5      # m/秒。壁になる瞬間のスクリーナーの速さ
+HOLD = 0.3       # 秒。守る人の横にいる時間
+USE = 2.0        # m。ボールを持つ人がスクリーナーの横を通る間隔
+DRIVE = 1.5      # m/秒。横を抜けるときの、ボールを持つ人の速さ
+REBOUND = 3.0    # 秒。シュートのあと、こぼれ球を争っているとみなす時間
+LONG = 3.0       # 秒。これより短い軌跡は使わない
+MARK = 3.0       # m。守る人が、ボールを持つ人についている距離
+
+
+class Path:
+    """軌跡を時刻で引けるようにしたもの。見失っている間は None。"""
+
+    def __init__(self, track, slack=0.35):
+        self.id, self.team, self.points, self.slack = track["id"], track["team"], track["points"], slack
+        self.times = [p[0] for p in self.points]
+
+    def at(self, t):
+        i = bisect.bisect_left(self.times, t)
+        a, b = self.points[max(i - 1, 0)], self.points[min(i, len(self.points) - 1)]
+        if a[0] <= t <= b[0] and b[0] - a[0] <= 2 * self.slack:
+            w = (t - a[0]) / (b[0] - a[0]) if b[0] > a[0] else 0
+            return a[1] + w * (b[1] - a[1]), a[2] + w * (b[2] - a[2])
+        near = min((a, b), key=lambda p: abs(p[0] - t))
+        return tuple(near[1:]) if abs(near[0] - t) <= self.slack else None
+
+    def speed(self, t, half=0.25):
+        a, b = self.at(t - half), self.at(t + half)
+        return math.dist(a, b) / (2 * half) if a and b else None
+
+
+def screens(tracks, holds, shots=()):
+    """ボールを持つ人へのスクリーン(オンボール)。
+
+    味方が、ボールを持つ人についている相手の横でほぼ止まり、ボールを持つ人がその味方を追い越した場面。
+    追い越したあと守る人が付いていけたかどうかは問わない。シュートの直後は、リバウンドの競り合いと区別できないので除く。
+    """
+    # 短い軌跡は、1人を二重に検出したものが多い
+    players = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"] and k["points"][-1][0] - k["points"][0][0] >= LONG}
+
+    def guard(ball, t):
+        """時刻tに、ボールを持つ人についている相手"""
+        b = ball.at(t)
+        near = [(math.dist(q, b), r.id) for r in players.values() if r.team != ball.team and b and (q := r.at(t))]
+        gap, id = min(near, default=(math.inf, None))
+        return id if gap <= MARK else None
+
+    out = []
+    for hold in holds:
+        ball = players.get(hold["id"])
+        if not ball:
+            continue
+        steps = [n * STEP for n in range(math.ceil(hold["start"] / STEP), math.floor(hold["end"] / STEP) + 1)]
+        for mate in players.values():
+            if mate.id == ball.id or mate.team != ball.team:
+                continue
+            for rival in players.values():
+                if rival.team == ball.team:
+                    continue
+                times = [t for t in steps if (p := mate.at(t)) and (q := rival.at(t)) and (b := ball.at(t)) and math.dist(p, q) <= TOUCH and math.dist(p, b) <= 4]
+                for run in split(times):
+                    slow = min((v for t in run if (v := mate.speed(t)) is not None), default=math.inf)
+                    if run[-1] - run[0] < HOLD - 1e-6 or slow > STILL:
+                        continue
+                    # 守る人が壁に当たるのは、ボールを持つ人が抜けた少しあとになることもある
+                    used = overtakes(ball, mate, max(run[0] - 1.0, hold["start"]), min(run[-1] + 0.6, hold["end"]))
+                    if used is None or rival.id not in (guard(ball, used), guard(ball, used - 0.5)):
+                        continue
+                    if any(s["t"] <= used <= s["end"] + REBOUND for s in shots):
+                        continue
+                    x, y = mate.at(used)
+                    start = min(run[0], used)
+                    out.append({"t": round(start, 2), "end": round(max(used, start), 2), "by": mate.id, "for": ball.id, "on": rival.id, "x": round(x, 2), "y": round(y, 2)})
+    out.sort(key=lambda s: s["t"])
+    kept = []
+    for s in out:  # 同じ壁を、守る人の入れ替わりなどで二度数えない
+        if not any(s["by"] == k["by"] and s["t"] - k["end"] <= 1.0 for k in kept):
+            kept.append(s)
+    return kept
+
+
+def split(times, gap=0.25):
+    runs = []
+    for t in times:
+        if runs and t - runs[-1][-1] <= gap:
+            runs[-1].append(t)
+        else:
+            runs.append([t])
+    return runs
+
+
+def overtakes(ball, mate, start, end):
+    """ボールを持つ人が、味方のすぐ横を自分から動いて追い越した時刻。なければ None。"""
+    t = start
+    while t <= end:
+        a, b, c, p = ball.at(t - 0.4), ball.at(t), ball.at(t + 0.4), mate.at(t)
+        if a and b and c and p and math.dist(b, p) <= USE and math.dist(a, c) >= DRIVE * 0.8:
+            way = c[0] - a[0], c[1] - a[1]
+            ahead = lambda q: (p[0] - q[0]) * way[0] + (p[1] - q[1]) * way[1]  # 進む向きで、味方がまだ前にいるか
+            if ahead(a) > 0 >= ahead(c):
+                return t
+        t += STEP
+    return None
+
+
+def result(shot):
+    """手で記録した成否を優先し、なければ推定を使う。"""
+    return shot["mark"] or shot["guess"]
+
+
+def stats(tracks, possession, shots, screens):
+    """選手別とチーム別の集計。auto は、手で確かめていない推定を含む数。"""
+    blank = lambda: {"points": 0, "made": 0, "tries": 0, "unknown": 0, "auto": 0, "assists": 0, "passes": 0, "turnovers": 0,
+                     "steals": 0, "rebounds": 0, "screens": 0, "held": 0.0, "distance": 0.0}
+    team = {k["id"]: k["team"] for k in tracks if k["team"] >= 0}
+    players = {id: blank() for id in team}
+
+    def add(id, key, value=1):
+        if id in players:
+            players[id][key] += value
+
+    for k in tracks:
+        add(k["id"], "distance", k["distance"])
+    for h in possession["holds"]:
+        add(h["id"], "held", h["end"] - h["start"])
+    for m in possession["moves"]:
+        add(m["from"], "passes" if m["kind"] == "pass" else "turnovers")
+        if m["kind"] != "pass":
+            add(m["to"], "steals")
+    for s in screens:
+        add(s["by"], "screens")
+    for n, s in enumerate(shots):
+        end = result(s)
+        add(s["id"], "tries")
+        add(s["id"], "auto", int(not s["mark"]))
+        if end is None:
+            add(s["id"], "unknown")
+        elif end == "made":
+            add(s["id"], "made")
+            add(s["id"], "points", s["points"])
+            # 2秒以内に味方から受けて決めたら、その味方のアシスト
+            given = [m for m in possession["moves"] if m["kind"] == "pass" and m["to"] == s["id"] and 0 <= s["t"] - m["end"] <= 2.0]
+            if given:
+                add(given[-1]["from"], "assists")
+        elif end == "miss":
+            limit = min(s["end"] + 4.0, shots[n + 1]["t"] if n + 1 < len(shots) else math.inf)
+            got = next((h for h in possession["holds"] if s["end"] - 0.1 <= h["start"] <= limit), None)
+            if got:
+                add(got["id"], "rebounds")
+    teams = [blank(), blank()]
+    for id, own in players.items():
+        for key, value in own.items():
+            teams[team[id]][key] += value
+    for row in (*players.values(), *teams):
+        row["held"], row["distance"] = round(row["held"], 1), round(row["distance"], 1)
+    return {"players": {str(id): row for id, row in players.items()}, "teams": teams}
