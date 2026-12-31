@@ -13,6 +13,9 @@ USE = 2.0        # m。ボールを持つ人がスクリーナーの横を通る
 DRIVE = 1.5      # m/秒。横を抜けるときの、ボールを持つ人の速さ
 REBOUND = 3.0    # 秒。シュートのあと、こぼれ球を争っているとみなす時間
 LONG = 3.0       # 秒。これより短い軌跡は使わない
+SETTLED = 1.0    # 秒。これだけ持っていれば、リバウンドの競り合いは終わったとみなす
+BESIDE = 1.5     # m。止まった味方の、すぐ横を抜けたとみなす間隔
+OPENED = 1.5     # m。壁で遅れた守る人との間隔が、これだけ開く
 MARK = 3.0       # m。守る人が、ボールを持つ人についている距離
 
 
@@ -62,6 +65,12 @@ def screens(tracks, holds, shots=()):
         for mate in players.values():
             if mate.id == ball.id or mate.team != ball.team:
                 continue
+            if (found := opened(ball, mate, players.values(), hold)):
+                used, rival = found
+                x, y = mate.at(used)
+                # シュートのあとに持ち直して落ち着いていれば、リバウンドの競り合いではない
+                if not any(s["t"] <= used <= s["end"] + REBOUND and hold["start"] < s["end"] for s in shots):
+                    out.append({"t": round(used, 2), "end": round(used, 2), "by": mate.id, "for": ball.id, "on": rival, "x": round(x, 2), "y": round(y, 2)})
             for rival in players.values():
                 if rival.team == ball.team:
                     continue
@@ -85,6 +94,25 @@ def screens(tracks, holds, shots=()):
         if not any(s["by"] == k["by"] and s["t"] - k["end"] <= 1.0 for k in kept):
             kept.append(s)
     return kept
+
+
+def opened(ball, mate, players, hold):
+    """守る人が壁に触れず回り込んだ場面。止まった味方のすぐ横を抜けた直後に、ついていた相手との間隔が大きく開く。"""
+    times = [t for n in range(math.ceil(hold["start"] / STEP), math.floor(hold["end"] / STEP) + 1) if ball.at(t := n * STEP) and mate.at(t)]
+    if not times:
+        return None
+    gap = lambda path, t: math.dist(p, b) if (p := path.at(t)) and (b := ball.at(t)) else None
+    used = min(times, key=lambda t: gap(mate, t))
+    slow = min((v for d in (-.4, -.2, 0, .2) if (v := mate.speed(used + d)) is not None), default=math.inf)
+    if used - hold["start"] < SETTLED or gap(mate, used) > BESIDE or slow > STILL or (ball.speed(used) or 0) < DRIVE:
+        return None
+    for rival in players:
+        if rival.team != ball.team:
+            before = [g for d in (-1, -.8, -.6, -.4) if (g := gap(rival, used + d)) is not None]
+            after = [g for d in (.2, .4, .6, .8, 1) if (g := gap(rival, used + d)) is not None]
+            if before and after and min(before) <= BESIDE and max(after) - min(before) >= OPENED:
+                return used, rival.id
+    return None
 
 
 def split(times, gap=0.25):

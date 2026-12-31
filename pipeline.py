@@ -456,7 +456,9 @@ def fill(groups, shirts, regular=0.4, overlap=0.3, reach=7.0):
         return groups
     length = max(g["parts"][-1]["t"][-1] for g in groups) - min(g["parts"][0]["t"][0] for g in groups)
     seconds = lambda g: sum(k["t"][-1] - k["t"][0] for k in g["parts"])
-    roster = [g for g in groups if number(g["votes"]) is not None and seconds(g) >= regular * length]
+    # 審判の服のしわも番号に読めることがあるので、2チームの人だけを名簿に入れる
+    teams = split_teams([{"t": np.concatenate([k["t"] for k in g["parts"]]), "c": [c for k in g["parts"] for c in k["c"]]} for g in groups])
+    roster = [g for g, team in zip(groups, teams) if team >= 0 and number(g["votes"]) is not None and seconds(g) >= regular * length]
     rest = [k for g in groups if not any(g is r for r in roster) for k in g["parts"]]
     left = []
 
@@ -475,7 +477,9 @@ def fill(groups, shirts, regular=0.4, overlap=0.3, reach=7.0):
         if color is not None and color_distance(color, shirts.teams[shirts.side(color)]) < 20:
             mates = [i for i, g in enumerate(roster) if shirts.same(g["shirt"][0], color)]
             free = [i for i in mates if fits(roster[i], part)]
-            if len(mates) >= 2 and len(free) == 1 and n in (None, number(roster[free[0]]["votes"])):
+            # 同じチームの誰の番号でもなければ、読み違いとみなす
+            others = {number(roster[i]["votes"]) for i in mates if i not in free}
+            if len(mates) >= 2 and len(free) == 1 and n not in others:
                 home = free[0]
         if home is None:
             left.append(part)
@@ -533,12 +537,16 @@ def build_tracks(frames, H, half=False, **options):
         tracker.update(t, *([f[n] for f in found] for n in range(len(seen))))
     tracks = [k for k in stitch(tracker.tracks) if k["t"][-1] - k["t"][0] >= 1.0]
     result = []
+    shortest = min(15.0, 0.4 * (max((k["t"][-1] for k in tracks), default=0) - min((k["t"][0] for k in tracks), default=0)))
+    least = shortest / max(np.median(np.diff([t for t, *_ in frames])), 1e-3) if len(frames) > 1 else 0
     for n, (k, team) in enumerate(zip(tracks, split_teams(tracks)), 1):
         t = np.array(k["t"])
+        # 短い断片の番号は読み違いが多く、審判などに番号はない
+        named = k["number"] is not None and team >= 0 and t[-1] - t[0] >= shortest and len(t) >= least
         p = smooth(t, np.array(k["p"]))
         gaps = np.diff(t)
         result.append({
-            "id": n, "team": team, "name": "" if k["number"] is None else f"#{k['number']}",
+            "id": n, "team": team, "name": f"#{k['number']}" if named else "",
             "distance": round(path_length(t, p), 2), "seconds": round(float(gaps[gaps <= 1.0].sum()), 2),
             "points": [[round(float(a), 3), round(float(x), 3), round(float(y), 3)] for a, (x, y) in zip(t, p)],
         })

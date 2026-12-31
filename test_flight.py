@@ -70,11 +70,17 @@ class FlightTest(unittest.TestCase):
         self.assertEqual([f["hoop"] for f in found], [0])
         self.assertLess(found[0]["end"], roll[-1][0])
 
+    def test_jumper_is_told_from_a_standing_spectator(self):
+        still, before, air = (300, 300, 340, 400), (420, 380, 470, 500), (480, 325, 510, 400)
+        jumped = lambda box: flight.jumped(1.0, box, [.5, 1.0], [[still, before], [still, air]])
+        self.assertEqual((jumped(air), jumped(still)), (True, False))
+        self.assertFalse(flight.jumped(1.0, air, [1.0], [[air]]))  # 映像の始まりで、前の様子が分からない
+
     def test_shooter_is_under_the_ball_not_the_nearest_body(self):
         # 守る人(右)の箱の中にボールが入っていても、上端に近い打った人(左)を選ぶ
         shooter, defender = (470, 325, 500, 420), (495, 270, 535, 425)
         by = flight.release(1.0, 500, 320, [1.0], [[defender, shooter]], [[(4.0, 7.0), (4.0, 8.0)]], METER)
-        self.assertEqual(by, [[1.0, 4.0, 8.0]])
+        self.assertEqual(by, [[1.0, 4.0, 8.0, False]])
         f = {"start": 1.0, "end": 1.5, "hoop": 0, "from": [[4.0, 7.0], [4.0, 8.0]], "to": [], "path": [], "by": by}
         tracks = [{"id": i, "team": i, "points": [[t / 10, 4.0, 7.0 + (1 - i)] for t in range(60)]} for i in (0, 1)]
         self.assertEqual(ball.possession([], tracks, [f])["shooters"], {f["start"]: 0})

@@ -38,6 +38,14 @@ class ScreenTest(unittest.TestCase):
         players = [track(1, 0, dribble), track(2, 0, lambda t: (6.2, 6.1)), track(3, 1, chase)]
         self.assertEqual(tactics.screens(players, HOLD, [{"t": 0.5, "end": 1.0}]), [])
 
+    def test_defender_goes_around_without_touching(self):
+        mate = track(2, 0, lambda t: (6.5, 8.0))
+        around = track(3, 1, lambda t: (5.2 + .5 * max(0, min(t, 4) - 2.2), 5.8))
+        self.assertEqual([(s["by"], s["for"], s["on"]) for s in self.find(mate, around)], [(2, 1, 3)])
+        follows = track(3, 1, lambda t: (dribble(t)[0] - .2, 5.8))
+        self.assertEqual(self.find(mate, follows), [])                                           # 遅れずに付いていった
+        self.assertEqual(self.find(mate, around, holds=[{"id": 1, "start": 1.8, "end": 5.0}]), [])  # 受けた直後
+
     def test_holder_who_stays_is_not_using_a_screen(self):
         still = [track(1, 0, lambda t: (5, 7)), track(2, 0, lambda t: (6.2, 6.1)), track(3, 1, lambda t: (5.2, 6.0))]
         self.assertEqual(tactics.screens(still, HOLD), [])
