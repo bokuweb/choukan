@@ -1,31 +1,37 @@
-"""使い方: uv run app.py 動画.mp4 [--port 8765]"""
+"""使い方: uv run app.py 動画.mp4 [--port 8765] / 撮影しながら使うとき: uv run app.py --live"""
 import argparse
 import hashlib
 import json
+import secrets
+import socket
 import threading
-from functools import lru_cache
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
 
-import ball
 import edits
-import flight
+import live
 import pipeline as pl
-import tactics
 
 ROOT = Path(__file__).parent
 app = FastAPI()
-video: Path
-store: Path
+video: Path | None = None  # 撮影を始めるまでは None
+store: Path | None = None
+filming = False  # --live で起動した
+password = None  # 他の端末からも開けるようにしたときだけ使う
 project = {"image": [], "court": [], "half": False, "result": None}
-job = {"running": False, "progress": 0.0, "error": None}
+job = {"running": False, "live": False, "progress": 0.0, "error": None, "updates": 0, "until": 0.0}
+latest = None  # 撮影中の (結果, スタッツなど)
+source = None  # 撮影中の録画
+detector = None  # 準備中の検出器
 history = []  # 元に戻す用。起動中だけ保持する
 lock = threading.Lock()
 
@@ -34,6 +40,7 @@ class Calibration(BaseModel):
     image: list[tuple[float, float]]
     court: list[tuple[float, float]]
     half: bool = False  # 3x3のハーフコート
+    size: tuple[int, int] | None = None  # 撮影前だけ。カメラの映像の大きさ
 
 
 class Analysis(BaseModel):
@@ -50,7 +57,14 @@ class Edit(BaseModel):
     mark: Literal["made", "miss", "none"] | None = None  # none = シュートではない
 
 
+def store_for(video):
+    key = hashlib.sha1(f"{video}:{video.stat().st_size}".encode()).hexdigest()[:10]
+    return ROOT / "data" / f"{video.stem}-{key}.json"
+
+
 def save():
+    if store is None:
+        return
     store.parent.mkdir(exist_ok=True)
     tmp = store.with_suffix(".tmp")
     tmp.write_text(json.dumps(project))
@@ -64,26 +78,17 @@ def calibration():
     return {"error": error, "inverse": np.linalg.inv(H).tolist(), "hoops": pl.hoops(H, video_size(), project["half"])}
 
 
-@lru_cache
 def video_size():
+    if project.get("size"):
+        return tuple(project["size"])
     cap = cv2.VideoCapture(str(video))
     return cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
 
 
 def derived():
-    """保持・パス・シュート・スクリーン・スタッツは保存せず、手で直した後の軌跡から毎回求める。"""
     result = project["result"]
-    if not result:
-        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None}
-    marks = result.get("marks", {})
-    # 人が「シュートではない」とした飛球は、パスとして扱う
-    flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
-    found = ball.possession(result.get("ball", []), result["tracks"], flights)
-    shooters = found.pop("shooters")
-    shots = flight.shots(flights, result["tracks"], marks, pl.HOOPS, shooters, project["half"])
-    screens = tactics.screens(result["tracks"], found["holds"], shots)
-    return {"possession": found, "shots": shots, "screens": screens, "attacks": tactics.attacks(result["tracks"], found, shots, screens),
-            "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens)}
+    # 撮影中の分は、集計と一緒に別のプロセスで求めてある
+    return latest[1] if latest and latest[0] is result else pl.derive(result, project["half"])
 
 
 @app.get("/")
@@ -93,12 +98,14 @@ def index():
 
 @app.get("/video")
 def get_video():
+    if video is None:
+        raise HTTPException(404, "まだ撮影していません")
     return FileResponse(video)
 
 
 @app.get("/api/state")
 def state():
-    return {**project, "name": video.name, "landmarks": pl.LANDMARKS, "half_landmarks": pl.HALF_LANDMARKS, "calibration": calibration(), **derived(), "job": job, "undo": len(history)}
+    return {**project, "name": video.name if video else "撮影の準備", "video": video is not None and not job["live"], "filming": filming, "landmarks": pl.LANDMARKS, "half_landmarks": pl.HALF_LANDMARKS, "calibration": calibration(), **derived(), "job": job, "undo": len(history)}
 
 
 @app.get("/api/job")
@@ -115,7 +122,11 @@ def calibrate(c: Calibration):
             pl.fit_homography(c.image, c.court)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        if video is None and not c.size:
+            raise HTTPException(400, "先にカメラを開いてください")
         project.update(image=c.image, court=c.court, half=c.half, result=None)  # 位置が変わるので古い結果は捨てる
+        if c.size:
+            project["size"] = c.size
         history.clear()
         save()
     return calibration()
@@ -128,15 +139,18 @@ def analyze(a: Analysis):
     with lock:
         if job["running"]:
             raise HTTPException(409, "すでに解析中です")
+        if video is None:
+            raise HTTPException(400, "先に撮影してください")
         if len(project["image"]) < 4:
             raise HTTPException(400, "先に位置合わせをしてください")
         H, _ = pl.fit_homography(project["image"], project["court"])
-        half = project["half"]
+        half, before = project["half"], (project["result"] or {}).get("tracks", [])
         job.update(running=True, progress=0.0, error=None)
 
     def run():
         try:
             result = pl.analyze(str(video), H, a.detector, half, progress=lambda p: job.update(progress=p))
+            result["tracks"] = pl.keep_teams(result["tracks"], before)
             with lock:
                 project["result"] = result
                 history.clear()
@@ -148,6 +162,87 @@ def analyze(a: Analysis):
 
     threading.Thread(target=run, daemon=True).start()
     return job
+
+
+@app.post("/api/live/start")
+def start(kind: Literal["mp4", "webm"]):
+    global video, store, source
+    with lock:
+        if not filming:
+            raise HTTPException(400, "撮影するには --live を付けて起動してください")
+        if job["running"]:
+            raise HTTPException(409, "すでに解析中です")
+        if len(project["image"]) < 4 or not project.get("size"):
+            raise HTTPException(400, "先に位置合わせをしてください")
+        H, _ = pl.fit_homography(project["image"], project["court"])
+        half, size = project["half"], project["size"]
+        folder = ROOT / "recordings"
+        folder.mkdir(exist_ok=True)
+        video = folder / f"{time.strftime('%Y%m%d-%H%M%S')}.{kind}"
+        store = None  # 録画の大きさが決まる、撮影の終わりに保存する
+        source = live.Growing(video)
+        project["result"] = None
+        history.clear()
+        job.update(running=True, live=True, progress=0.0, error=None, updates=0, until=0.0)
+
+    def publish(result, found, until):
+        global latest
+        with lock:
+            latest = result, found
+            project["result"] = result
+            job.update(updates=job["updates"] + 1, until=until)
+
+    def run():
+        global store
+        try:
+            live.follow(source, H, half, size, publish, detector.result())
+        except Exception as e:
+            job["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            source.finish()
+            with lock:
+                store = store_for(video)
+                save()
+            job.update(running=False, live=False)
+
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+@app.post("/api/live/chunk")
+async def chunk(n: int, request: Request):
+    if request.headers.get("content-type") != "application/octet-stream":  # 他のサイトのページからは送れない形式に限る
+        raise HTTPException(415, "録画の形式が違います")
+    data = await request.body()
+    try:
+        if source is None:
+            raise ValueError("撮影を始めていません")
+        source.push(n, data)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return job
+
+
+@app.post("/api/live/stop")
+def stop():
+    if source is None:
+        raise HTTPException(409, "撮影を始めていません")
+    source.finish()
+    return job
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    """同じWi-Fiの他の人に見られないよう、起動時に表示したURLを開いた端末だけを通す。"""
+    if password:
+        same = lambda given: secrets.compare_digest((given or "").encode(), password.encode())
+        if same(request.query_params.get("key")):
+            r = RedirectResponse("/")
+            r.set_cookie("key", password, httponly=True, samesite="strict", secure=request.url.scheme == "https", max_age=86400)
+            return r
+        if not same(request.cookies.get("key")):
+            return PlainTextResponse("起動時に表示されたURLを開いてください", 403)
+    return await call_next(request)
 
 
 @app.post("/api/edit")
@@ -186,16 +281,40 @@ def edit(e: Edit):
         return {"result": project["result"], **derived(), "undo": len(history)}
 
 
+def address():
+    """他の端末から見た、このパソコンのアドレス。通信はしない(UDPの宛先を決めるだけ)。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("video", type=Path)
+    ap.add_argument("video", type=Path, nargs="?")
+    ap.add_argument("--live", action="store_true", help="ブラウザーのカメラで撮影しながら解析する")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--share", action="store_true", help="同じWi-Fiの端末からも開けるようにする")
+    ap.add_argument("--cert", type=Path, help="HTTPSの証明書。他の端末のカメラを使うには必要")
+    ap.add_argument("--key", type=Path, help="証明書の秘密鍵")
     args = ap.parse_args()
-    video = args.video.resolve()
-    if not video.is_file():
-        ap.error(f"動画がありません: {video}")
-    key = hashlib.sha1(f"{video}:{video.stat().st_size}".encode()).hexdigest()[:10]
-    store = ROOT / "data" / f"{video.stem}-{key}.json"
-    if store.exists():
-        project.update(json.loads(store.read_text()))
-    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    if args.live == bool(args.video):
+        ap.error("動画か --live のどちらかを指定してください")
+    if bool(args.cert) != bool(args.key):
+        ap.error("--cert と --key は両方指定してください")
+    filming = args.live
+    if args.video:
+        video = args.video.resolve()
+        if not video.is_file():
+            ap.error(f"動画がありません: {video}")
+        store = store_for(video)
+        if store.exists():
+            project.update(json.loads(store.read_text()))
+    if filming:
+        detector = ThreadPoolExecutor(1).submit(live.prepare)
+    if args.share:
+        password = secrets.token_urlsafe(9)
+        print(f"他の端末ではこのURLを開いてください: {'https' if args.cert else 'http'}://{address()}:{args.port}/?key={password}", flush=True)
+    uvicorn.run(app, host="0.0.0.0" if args.share else "127.0.0.1", port=args.port, log_level="warning", ssl_certfile=args.cert, ssl_keyfile=args.key)

@@ -61,6 +61,13 @@ class Nets:
         for n, (top, bottom, left, right) in self.boxes.items():
             self.views[n].append(frame[top:bottom, left:right].copy())
 
+    def copy(self):
+        """書き足している途中でも、時刻と画像の数がそろった写しを返す。"""
+        out = Nets([], 1)
+        n = min([len(v) for v in self.views.values()], default=0)
+        out.times, out.views = self.times[:n], {k: v[:n] for k, v in self.views.items()}
+        return out
+
     def shaken(self, n, start, end, limit):
         """打つ前と比べてネットの見え方が変わっていた秒数。映像が途中で終わり、まだ決められなければ None。"""
         t = np.array(self.times)

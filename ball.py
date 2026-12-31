@@ -3,6 +3,7 @@
 ボールは小さく頻繁に体に隠れるので、弱い候補も含めて受け取り、動かない誤検出を除いてから
 時間のつながりが最も良い列を選ぶ。空中のボールは床に投影できないため、位置は画像座標のまま扱う。
 """
+import bisect
 import math
 from collections import Counter
 
@@ -120,7 +121,8 @@ def position(k, t, slack=0.35):
     p = k["points"]
     if not p[0][0] - slack <= t <= p[-1][0] + slack:
         return None
-    q = min(p, key=lambda q: abs(q[0] - t))
+    i = bisect.bisect_left(p, t, key=lambda q: q[0])
+    q = min(p[max(i - 1, 0):i + 1], key=lambda q: abs(q[0] - t))
     return q[1:] if abs(q[0] - t) <= slack else None
 
 
