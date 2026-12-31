@@ -56,6 +56,15 @@ class BallTest(unittest.TestCase):
         tracks[1] = track(2, 1, 7.0)
         self.assertEqual(shooter(7.0), 2)   # 離れた相手が打ったなら、奪ったとみなす
 
+    def test_jumping_shooter_projects_away_from_the_track(self):
+        tracks = [track(1, 0, 4.0), track(2, 1, 9.0)]
+        shot = lambda x, air: [{"start": 2.2, "end": 3.0, "hoop": 0, "from": [], "to": [], "by": [[2.2, x, 5.0, air]]}]
+        shooter = lambda *spot: ball.possession([], tracks, shot(*spot))["shooters"][2.2]
+        self.assertEqual(shooter(2.0, True), 1)
+        self.assertIsNone(shooter(2.0, False))  # 立っている観客
+        self.assertIsNone(shooter(6.4, True))   # 2人のどちらか決められない
+        self.assertIsNone(shooter(0.5, True))   # 遠すぎる
+
     def test_holder_kept_while_still_in_reach(self):
         tracks = [track(1, 0, 2.0), track(3, 1, 3.5)]
         both = [[3.5, 5.0], [2.0, 5.0]]

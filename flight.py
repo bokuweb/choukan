@@ -179,7 +179,7 @@ def reach(x, y, boxes, feet):
 
 
 def release(start, x, y, times, people, feet, meter):
-    """放した人の候補 [時刻, 足元x, 足元y] を、確からしい順に。
+    """放した人の候補 [時刻, 足元x, 足元y, 跳んでいるか] を、確からしい順に。
 
     ボールは打った人の伸ばした腕の先にあるので、箱の上端に最も近い人とする。
     守る人は並んで跳んでも少し遠い。片方が隠れるコマがあるため、前後の数コマで比べる。
@@ -187,8 +187,23 @@ def release(start, x, y, times, people, feet, meter):
     found = []
     for t, boxes, spots in zip(times, people, feet):
         if start - .2 <= t <= start + .1:
-            found += [(math.hypot(max(b[0] - x, 0, x - b[2]), y - b[1]), t, p) for b, p in zip(boxes, spots)]
-    return [[round(float(v), 3) for v in (t, *p)] for d, t, p in sorted(found, key=lambda f: f[0]) if d <= .6 * meter][:5]
+            found += [(math.hypot(max(b[0] - x, 0, x - b[2]), y - b[1]), t, p, b) for b, p in zip(boxes, spots)]
+    found = sorted((f for f in found if f[0] <= .6 * meter), key=lambda f: f[0])[:5]
+    return [[*(round(float(v), 3) for v in (t, *p)), jumped(t, b, times, people)] for _, t, p, b in found]
+
+
+def jumped(t, box, times, people):
+    """0.4〜0.6秒前に、同じ所に人の箱がなければ、動いてきて跳んだ人とみなす。立っている観客や審判と区別する。"""
+    before = [boxes for s, boxes in zip(times, people) if t - .6 <= s <= t - .4]
+    return bool(before) and all(overlap(box, b) < .3 for boxes in before for b in boxes)
+
+
+def overlap(a, b):
+    w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    if w <= 0 or h <= 0:
+        return 0.0
+    both = w * h
+    return both / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both)
 
 
 def dropped(blobs, end, rim, meter):

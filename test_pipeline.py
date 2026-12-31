@@ -103,6 +103,21 @@ class StitchTest(unittest.TestCase):
         # 全員が映っている間に現れた人は、誰にも足さない
         self.assertEqual(len(pl.stitch([*tracks, walk(2, 6, 7, 0, RED, 1)])), 5)
 
+        # 名簿にない番号は読み違いとみなし、同じチームの別の人の番号なら足さない
+        size = lambda n: sorted(len(k["t"]) for k in pl.stitch([*tracks, walk(8.5, 11.5, 2.5, 0, RED, number=n)]))
+        self.assertEqual(size(14), [190, 200, 200, 200])
+        self.assertEqual(size(5), [30, 160, 200, 200, 200])
+
+    def test_names_only_for_players_seen_long_enough(self):
+        H = np.eye(3)
+        def frames(people, end=40):
+            for t in np.arange(end * 10) / 10:
+                now = [(x, c, n) for a, b, x, c, n in people if a <= t < b]
+                yield t, [(x - .2, 3.0, x + .2, 5.0) for x, *_ in now], [c for _, c, _ in now], [None] * len(now), [worn(n) for *_, n in now]
+        dark = np.array([60.0, 134, 118])
+        found = pl.build_tracks(list(frames([(0, 40, 2, RED, 4), (0, 40, 5, RED, 5), (0, 40, 8, BLUE, 6), (0, 40, 11, BLUE, 8), (0, 40, 14, dark, 3), (20, 25, 17, BLUE, 9)])), H)
+        self.assertEqual(sorted(k["name"] for k in found), ["", "", "#4", "#5", "#6", "#8"])
+
     def test_nine_seen_as_ninety_nine(self):
         k = walk(0, 6, 2, 0, RED, number=9)
         k["n"][40:55] = [worn(99)] * 15

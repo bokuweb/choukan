@@ -135,6 +135,17 @@ def near_tracks(spots, tracks, t):
     return ids
 
 
+def below(x, y, tracks, t, far=3.0, side=0.8):
+    """跳んでいる人の軌跡。足が床を離れると足元は実際より遠くへ投影されるので、軌跡の位置とは1mより離れることがある。
+
+    ずれは映像の奥へ向かうが、カメラの位置は保存していない。同じくらい近い人が他にいるときは決めない。
+    """
+    there = sorted((math.dist(p, (x, y)), k["id"]) for k in tracks if (p := position(k, t)))
+    if there and there[0][0] <= far and (len(there) == 1 or there[1][0] - there[0][0] >= side):
+        return [there[0][1]]
+    return []
+
+
 def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5):
     """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。"""
     players = [k for k in tracks if k["team"] >= 0]
@@ -162,7 +173,9 @@ def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5)
             if steady and t - steady[2] <= bridge and close(steady[0], reach, t):
                 ids = [steady[0]]
             by = next((f.get("by") for f in flights if f["start"] == t), None) or []
-            ids = next((found for s, *spot in by if (found := near_tracks([spot], players, s))), ids)
+            ids = next((found for s, x, y, *_ in by if (found := near_tracks([(x, y)], players, s))), ids)
+            if not ids:
+                ids = next((found for s, x, y, *air in by if any(air) and (found := below(x, y, players, s))), [])
             # 後ろの観客が最も近く見えるときや、手を伸ばした守る人と重なっているときは、持っていた側の人が打ったとみなす
             recent = [r for r in runs if r[2] - r[1] >= min_hold and t - r[2] <= bridge]
             had = next((r for r in reversed(recent) if r[2] - r[1] >= 0.5), max(recent, key=lambda r: r[2] - r[1], default=None))
