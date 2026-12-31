@@ -48,7 +48,8 @@ const toImg=([x,y])=>{const h=S.calibration.inverse,w=h[2][0]*x+h[2][1]*y+h[2][2
 const at=(k,t)=>{const p=k.points;if(t<p[0][0]-.1||t>p.at(-1)[0]+.1)return null;let i=p.findIndex(q=>q[0]>=t);if(i<0)i=p.length-1;if(!i)return p[0].slice(1);const[a,b]=[p[i-1],p[i]],f=(t-a[0])/(b[0]-a[0]);return b[0]-a[0]>1.05?null:[a[1]+(b[1]-a[1])*Math.min(f,1),a[2]+(b[2]-a[2])*Math.min(f,1)]};
 const label=k=>k.name||String(k.id),byId=id=>S.result?.tracks.find(k=>k.id==id);
 // ボールは空中だと床の位置が決まらないため、コート図では保持者の印で示し、映像にだけ位置を描く
-const ballAt=t=>{const b=S.result?.ball||[];let i=b.findIndex(q=>q[0]>=t);if(i<0)i=b.length-1;if(i<0)return null;const q=b[i],p=b[i-1];if(p&&q[0]-p[0]<=.5&&t>=p[0]&&t<=q[0]){const f=(t-p[0])/(q[0]-p[0]);return[p[1]+(q[1]-p[1])*f,p[2]+(q[2]-p[2])*f]}return Math.abs(q[0]-t)<=.1?[q[1],q[2]]:null};
+// [x, y, 推定か]。解析は毎秒10コマなので、0.15秒を超える間隔は見えなかったコマがある。その間は前後を直線で結んだ推定
+const ballAt=t=>{const b=S.result?.ball||[];let i=b.findIndex(q=>q[0]>=t);if(i<0)i=b.length-1;if(i<0)return null;const q=b[i],p=b[i-1];if(p&&q[0]-p[0]<=.5&&t>=p[0]&&t<=q[0]){const f=(t-p[0])/(q[0]-p[0]);return[p[1]+(q[1]-p[1])*f,p[2]+(q[2]-p[2])*f,q[0]-p[0]>.15&&t-p[0]>.05&&q[0]-t>.05]}return Math.abs(q[0]-t)<=.1?[q[1],q[2],false]:null};
 const holderAt=t=>S.possession?.holds.find(h=>t>=h.start-.05&&t<=h.end+.05)?.id;
 const tracks=()=>(S.result?.tracks||[]).filter(k=>k.team>=0);
 function draw(){
@@ -92,7 +93,7 @@ function draw(){
     el(c,'polyline',{points:[...tr,p.join()].join(' '),fill:'none',stroke:col,'stroke-width':.12,opacity:.5*dim});
     const g=el(c,'g',{class:'dot',opacity:dim});g.dataset.id=k.id;if(k.id==holder)el(g,'circle',{cx:p[0],cy:p[1],r:.68,fill:'none',stroke:'var(--ball)','stroke-width':.16});el(g,'circle',{cx:p[0],cy:p[1],r:.45,fill:col});el(g,'text',{x:p[0],y:p[1]+.2,'text-anchor':'middle','font-size':Math.min(.55,1.3/label(k).length),'font-weight':600,fill:'var(--on)'},label(k));
     const q=S.calibration&&toImg(p);if(q){el(o,'ellipse',{cx:q[0],cy:q[1],rx:24*u,ry:8*u,opacity:dim,fill:'none',stroke:k.team?'#ff8a55':'#5aa2ff','stroke-width':3*u});el(o,'text',{x:q[0],y:q[1]+26*u,'text-anchor':'middle','font-size':17*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke'},label(k))}}
-  if(bp)el(o,'circle',{cx:bp[0],cy:bp[1],r:13*u,fill:'none',stroke:'#ffd21f','stroke-width':3*u});
+  if(bp)el(o,'circle',{cx:bp[0],cy:bp[1],r:13*u,fill:'none',stroke:'#ffd21f','stroke-width':3*u,...bp[2]&&{'stroke-dasharray':`${6*u} ${5*u}`}});
 }
 function stats(){const box=$('stats');box.replaceChildren();shotList();flow();if(!S.result||mode)return;
   const held={},made={};for(const h of S.possession.holds)held[h.id]=(held[h.id]||0)+h.end-h.start;for(const m of S.possession.moves)if(m.kind=='pass')made[m.from]=(made[m.from]||0)+1;const tries={};for(const s of S.shots)(tries[s.id]??=[]).push(s);
@@ -116,7 +117,7 @@ function flow(){const box=$('flow');box.replaceChildren();if(!S.result||mode)ret
   if(!S.result.ball){p.textContent='この結果にはボールの情報がありません。もう一度解析してください';return box.append(p)}
   if(!S.possession.moves.length){p.textContent='パスは見つかりませんでした';return box.append(p)}
   for(const m of S.possession.moves){const li=document.createElement('li'),b=document.createElement('button');b.textContent=`${m.t.toFixed(1)}秒 ${label(byId(m.from))} → ${label(byId(m.to))}${m.kind=='pass'?'':'（相手へ）'}`;b.title='この場面へ移動';b.onclick=()=>jump(m.t-.3);li.append(b);ol.append(li)}
-  p.textContent='見えている範囲からの推定です。チームと番号を直すと計算し直します';box.append(ol,p)}
+  p.textContent='見えている範囲からの推定です。映像の輪が破線の間は、ボールが見えず前後から補った位置です。チームと番号を直すと計算し直します';box.append(ol,p)}
 function buttons(){$('run').disabled=S.job.running||mode||!S.calibration;$('calib').disabled=S.job.running;$('kind').hidden=!mode;$('three').checked=S.half;$('kind').title='奥行き11m、リング1つ';$('undo').disabled=!S.undo||S.job.running;$('calib').textContent=mode?'位置合わせを終える':'コートの位置合わせ';document.body.className=mode?'calib':'';v.controls=!mode}
 function render(){buttons();panel();draw();stats()}
 const status=()=>say(!S.calibration?'まず「コートの位置合わせ」を押してください':!S.result?`位置合わせ済み（誤差 ${(S.calibration.error*100).toFixed(0)} cm）。「解析する」を押してください`:`軌跡 ${S.result.tracks.length} 本。選手の点を押すと、最も近い相手との距離が出ます。同じ人が途中で別の番号になることがあります`);
