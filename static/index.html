@@ -30,9 +30,9 @@ td button{padding:1px 10px}.t0{color:var(--a)}.t1{color:var(--b)}.off{opacity:.4
 <button id="calib">コートの位置合わせ</button>
 <select id="det" aria-label="検出方法"><option value="rfdetr">RF-DETR（初回は約370MB取得）</option><option value="motion">動き検出（簡易）</option></select>
 <label id="kind" hidden><input type="checkbox" id="three"> 3x3のハーフコート</label>
-<button id="run" class="main">解析する</button></header>
-<main><section><div id="stage"><video id="v" src="/video" controls muted playsinline></video><svg id="over"></svg></div><p id="msg" role="status"></p><div id="attacks"></div><div id="shots"></div><div id="screens"></div><div id="flow"></div></section>
-<section><div id="focus" hidden><div><b id="gap"></b><span>最も近い相手まで</span></div><div><b id="speed"></b><span id="who"></span></div></div><form id="edit" hidden><input id="nm" aria-label="選手名" placeholder="選手名" maxlength="20"><button type="button" id="cut">ここで分ける</button><button type="button" id="join" aria-pressed="false">つなぐ</button><button type="button" id="swap" aria-pressed="false">ここから入れ替える</button><span id="next"></span></form><svg id="court"></svg><div style="display:flex;gap:8px;margin-top:8px"><button id="half"></button><button id="space" aria-pressed="false">支配エリア</button><button id="heat" aria-pressed="false">居場所</button><button id="undo" disabled>元に戻す</button></div><p id="share" hidden></p><div id="stats"></div></section></main>
+<button id="cam" hidden>カメラを開く</button><button id="rec" class="main" hidden>撮影を始める</button><button id="run" class="main">解析する</button></header>
+<main><section><div id="stage"><video id="v" controls muted playsinline></video><svg id="over"></svg></div><p id="msg" role="status"></p><div id="attacks"></div><div id="shots"></div><div id="screens"></div><div id="flow"></div></section>
+<section><div id="focus" hidden><div><b id="gap"></b><span>最も近い相手まで</span></div><div><b id="speed"></b><span id="who"></span></div></div><form id="edit" hidden><input id="nm" aria-label="選手名" placeholder="選手名" maxlength="20"><button type="button" id="cut">ここで分ける</button><button type="button" id="join" aria-pressed="false">つなぐ</button><button type="button" id="swap" aria-pressed="false">ここから入れ替える</button><span id="next"></span></form><svg id="court"></svg><div style="display:flex;gap:8px;margin-top:8px"><button id="half"></button><button id="now" hidden>最新へ戻る</button><button id="space" aria-pressed="false">支配エリア</button><button id="heat" aria-pressed="false">居場所</button><button id="undo" disabled>元に戻す</button></div><p id="share" hidden></p><div id="stats"></div></section></main>
 <script>
 const $=id=>document.getElementById(id),v=$('v'),NS='http://www.w3.org/2000/svg';
 let S,mode=false,sel=null,focus=null,pending=null,armed=null,space=false,heat=false,pts=new Map(),half=true;
@@ -68,7 +68,7 @@ function draw(){
       const pick=()=>{sel=k;say(`映像の中で「${n}」をクリックしてください`);draw()};m.onclick=pick;m.onkeydown=e=>{if(e.key=='Enter'||e.key==' '){e.preventDefault();pick()}};
       const p=pts.get(k);if(p){el(o,'circle',{cx:p[0],cy:p[1],r:6*u,fill:'none',stroke:'#ff4d2e','stroke-width':2.5*u});el(o,'text',{x:p[0]+9*u,y:p[1]-7*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke','font-size':15*u},n)}});
     return}
-  const t=v.currentTime,now=tracks().map(k=>[k,at(k,t)]).filter(q=>q[1]),me=now.find(q=>q[0].id==focus);
+  const t=clock(),now=tracks().map(k=>[k,at(k,t)]).filter(q=>q[1]),me=now.find(q=>q[0].id==focus);
   let near=null;if(me)for(const q of now)if(q[0].team!=me[0].team){const d=Math.hypot(q[1][0]-me[1][0],q[1][1]-me[1][1]);if(!near||d<near[2])near=[...q,d]}
   $('share').hidden=!space;
   if(space){const n=[0,0],X=S.half?11:half?14:28,h=.5;  // 最も近い選手のチームで塗る。速さや向きは考慮しない
@@ -93,12 +93,13 @@ function draw(){
     if(on){const f=S.result.flights.find(f=>f.start==s.t);el(o,'polyline',{points:f.path.filter(p=>p[0]<=t+.05).map(p=>p[1]+','+p[2]).join(' '),fill:'none',stroke:'#ffd21f','stroke-width':3*u,opacity:.8})}}
   for(const s of S.screens)if(t>=s.t-.3&&t<=s.end+.7){const m=byId(s.by),b=byId(s.for),p=m&&at(m,t),q=b&&at(b,t);if(!p||!q)continue;const d=Math.hypot(q[0]-p[0],q[1]-p[1])||1,nx=-(q[1]-p[1])/d,ny=(q[0]-p[0])/d;
     el(c,'line',{x1:p[0]-nx,y1:p[1]-ny,x2:p[0]+nx,y2:p[1]+ny,stroke:'var(--fg)','stroke-width':.22,'stroke-linecap':'round'});el(c,'text',{x:p[0],y:p[1]-.8,'text-anchor':'middle','font-size':.6,fill:'var(--fg)'},'スクリーン')}
-  const holder=holderAt(t),bp=ballAt(t);
+  if(S.job.live)o.replaceChildren();  // 映像は今、集計は数秒前なので重ねない
+  const holder=holderAt(t),bp=S.job.live?null:ballAt(t);
   for(const[k,p]of now){const dim=me&&k!=me[0]&&k!=near?.[0]?.25:1,col=`var(--${k.team?'b':'a'})`;
     const tr=k.points.filter(q=>q[0]<=t&&q[0]>t-2).map(q=>q[1]+','+q[2]);
     el(c,'polyline',{points:[...tr,p.join()].join(' '),fill:'none',stroke:col,'stroke-width':.12,opacity:.5*dim});
     const g=el(c,'g',{class:'dot',opacity:dim});g.dataset.id=k.id;if(k.id==holder)el(g,'circle',{cx:p[0],cy:p[1],r:.68,fill:'none',stroke:'var(--ball)','stroke-width':.16});el(g,'circle',{cx:p[0],cy:p[1],r:.45,fill:col});el(g,'text',{x:p[0],y:p[1]+.2,'text-anchor':'middle','font-size':Math.min(.55,1.3/label(k).length),'font-weight':600,fill:'var(--on)'},label(k));
-    const q=S.calibration&&toImg(p);if(q){el(o,'ellipse',{cx:q[0],cy:q[1],rx:24*u,ry:8*u,opacity:dim,fill:'none',stroke:k.team?'#ff8a55':'#5aa2ff','stroke-width':3*u});el(o,'text',{x:q[0],y:q[1]+26*u,'text-anchor':'middle','font-size':17*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke'},label(k))}}
+    const q=S.calibration&&!S.job.live&&toImg(p);if(q){el(o,'ellipse',{cx:q[0],cy:q[1],rx:24*u,ry:8*u,opacity:dim,fill:'none',stroke:k.team?'#ff8a55':'#5aa2ff','stroke-width':3*u});el(o,'text',{x:q[0],y:q[1]+26*u,'text-anchor':'middle','font-size':17*u,fill:'#fff',stroke:'#000','stroke-width':3*u,'paint-order':'stroke'},label(k))}}
   if(bp)el(o,'circle',{cx:bp[0],cy:bp[1],r:13*u,fill:'none',stroke:'#ffd21f','stroke-width':3*u,...bp[2]&&{'stroke-dasharray':`${6*u} ${5*u}`}});
 }
 // 表とCSVで同じ列を使う。[見出し, 説明, 値]
@@ -124,7 +125,11 @@ function screenList(){const box=$('screens');box.replaceChildren();if(!S.result|
   if(!S.screens.length){p.textContent='スクリーンは見つかりませんでした';return box.append(p)}
   for(const s of S.screens){const li=document.createElement('li'),b=document.createElement('button');b.textContent=`${s.t.toFixed(1)}秒 ${label(byId(s.by))} が ${label(byId(s.for))} に`;b.title='この場面へ移動';b.onclick=()=>jump(s.t);li.append(b);ol.append(li)}
   p.textContent='位置と動きから推定した候補です。ボールを持つ選手へのものだけを出し、手渡しや偶然並んだ場面も混ざります';box.append(ol,p)}
-const jump=t=>{v.pause();v.currentTime=Math.max(t,0)};
+// 撮影中はコート図だけを、集計できた所まで遅れて動かす。過去の場面を選ぶと、そこから今まで続けて見られる
+let cam=null,recorder=null,back=null;
+const newest=()=>Math.max(0,...tracks().map(k=>k.points.at(-1)[0])),clock=()=>!S.job.live?v.currentTime:back?Math.min(back.t+(performance.now()-back.at)/1e3,newest()):newest();
+const jump=t=>{if(S.job.live){back={t:Math.max(t,0),at:performance.now()};buttons();return draw()}v.pause();v.currentTime=Math.max(t,0)};
+$('now').onclick=()=>{back=null;buttons();draw()};
 function shotList(){const box=$('shots');box.replaceChildren();if(!S.result||mode)return;const h=document.createElement('h2'),ol=document.createElement('ol'),p=document.createElement('p');h.textContent='シュート';box.append(h);
   if(!S.result.flights||!S.result.hoops.length){p.textContent=S.result.flights?'リングが画面に映っていないか、位置を計算できないため、シュートは調べていません':'この結果にはシュートの情報がありません。もう一度解析してください';return box.append(p)}
   if(!S.shots.length){p.textContent='シュートは見つかりませんでした';return box.append(p)}
@@ -139,25 +144,26 @@ function flow(){const box=$('flow');box.replaceChildren();if(!S.result||mode)ret
   for(const m of S.possession.moves){const li=document.createElement('li'),b=document.createElement('button');b.textContent=`${m.t.toFixed(1)}秒 ${label(byId(m.from))} → ${label(byId(m.to))}${m.kind=='pass'?'':'（相手へ）'}`;b.title='この場面へ移動';b.onclick=()=>jump(m.t-.3);li.append(b);ol.append(li)}
   if(S.links.length){const q=document.createElement('p');q.textContent='多い組み合わせ: '+S.links.slice(0,6).map(([a,b,n])=>`${label(byId(a))} → ${label(byId(b))} ${n}本`).join('、');box.append(q)}
   p.textContent='見えている範囲からの推定です。映像の輪が破線の間は、ボールが見えず前後から補った位置です。チームと番号を直すと計算し直します';box.append(ol,p)}
-function buttons(){$('run').disabled=S.job.running||mode||!S.calibration;$('calib').disabled=S.job.running;$('kind').hidden=!mode;$('three').checked=S.half;$('kind').title='奥行き11m、リング1つ';$('undo').disabled=!S.undo||S.job.running;$('calib').textContent=mode?'位置合わせを終える':'コートの位置合わせ';document.body.className=mode?'calib':'';v.controls=!mode}
+function buttons(){$('run').disabled=S.job.running||mode||!S.calibration;$('calib').disabled=S.job.running||!S.video&&!cam;$('run').hidden=$('det').hidden=S.filming&&!S.video;
+  $('cam').hidden=!S.filming||S.job.live||!!cam;$('cam').disabled=S.job.running;$('rec').hidden=!cam&&!S.job.live;$('rec').disabled=mode||!S.calibration||S.job.live&&recorder?.state!='recording'&&!!cam;$('rec').textContent=S.job.live?'撮影を終える':'撮影を始める';$('now').hidden=!S.job.live||!back;$('kind').hidden=!mode;$('three').checked=S.half;$('kind').title='奥行き11m、リング1つ';$('undo').disabled=!S.undo||S.job.running;$('calib').textContent=mode?'位置合わせを終える':'コートの位置合わせ';document.body.className=mode?'calib':'';v.controls=!mode&&!cam&&!S.job.live}
 function render(){buttons();panel();draw();stats()}
-const status=()=>say(!S.calibration?'まず「コートの位置合わせ」を押してください':!S.result?`位置合わせ済み（誤差 ${(S.calibration.error*100).toFixed(0)} cm）。「解析する」を押してください`:`軌跡 ${S.result.tracks.length} 本。選手の点を押すと、最も近い相手との距離が出ます。同じ人が途中で別の番号になることがあります`);
+const status=()=>say(S.filming&&!S.video&&!cam?'端末を三脚で固定し、「カメラを開く」を押してください':cam&&S.calibration?'位置合わせ済みです。端末を動かさずに「撮影を始める」を押してください':!S.calibration?'まず「コートの位置合わせ」を押してください':!S.result?`位置合わせ済み（誤差 ${(S.calibration.error*100).toFixed(0)} cm）。「解析する」を押してください`:`軌跡 ${S.result.tracks.length} 本。選手の点を押すと、最も近い相手との距離が出ます。同じ人が途中で別の番号になることがあります`);
 $('calib').onclick=()=>{if(!mode&&!sure('calib'))return;mode=!mode;sel=null;if(mode){v.pause();say('右のコート図で目印を選び、映像の同じ場所をクリックします（4点以上）')}else{if(!S.calibration)return load().catch(e=>say(e.message,1));status()}render()};
 // コートの種類で目印の意味が変わるため、選び直したら対応づけもやり直す。保存は4点そろったとき
 $('three').onchange=()=>{S.half=$('three').checked;S.calibration=null;S.result=null;S.shots=[];pts.clear();sel=null;say('コートの種類を変えました。目印を4点以上選び直してください');render()};
 $('over').onclick=async e=>{if(!mode)return;if(!sel)return say('先に右のコート図で目印を選んでください',1);
   const p=new DOMPoint(e.clientX,e.clientY).matrixTransform($('over').getScreenCTM().inverse());pts.set(sel,[p.x,p.y]);sel=null;
-  if(pts.size>=4)try{S.calibration=await api('/api/calibrate',{image:[...pts.values()],court:[...pts.keys()].map(k=>k.split(',').map(Number)),half:S.half});S.result=null;S.shots=[];S.undo=0;say(`${pts.size}点、誤差 ${(S.calibration.error*100).toFixed(0)} cm。黄色の線が実際のラインに重なれば完了です`)}catch(e){say(e.message,1)}
+  if(pts.size>=4)try{S.calibration=await api('/api/calibrate',{image:[...pts.values()],court:[...pts.keys()].map(k=>k.split(',').map(Number)),half:S.half,...cam&&{size:[v.videoWidth,v.videoHeight]}});S.result=null;S.shots=[];S.undo=0;say(`${pts.size}点、誤差 ${(S.calibration.error*100).toFixed(0)} cm。黄色の線が実際のラインに重なれば完了です`)}catch(e){say(e.message,1)}
   else say(`あと${4-pts.size}点選んでください`);render()};
 // 再生中は毎フレーム描き直すので、個々の点ではなくコート全体で受ける
 $('court').onpointerdown=e=>{if(mode)return;const g=e.target.closest('.dot');if(g)choose(+g.dataset.id);else if(!pending)setFocus(null)};
 function setFocus(id){focus=id;pending=null;panel();stats();draw()}
 // つなぐ・入れ替えるの相手選び中なら相手として、そうでなければ注目する選手として扱う
 function choose(id,seek){
-  if(pending&&id!=focus){const op=pending;pending=null;return edit({op,id:focus,other:id,t:v.currentTime})}
+  if(pending&&id!=focus){const op=pending;pending=null;return edit({op,id:focus,other:id,t:clock()})}
   if(id==focus)return setFocus(null);
-  setFocus(id);const k=byId(id);if(seek&&!at(k,v.currentTime))v.currentTime=k.points[0][0]+.05}
-async function edit(b){try{v.pause();const r=await api('/api/edit',b);for(const k of ['result','possession','shots','screens','attacks','links','stats','undo'])S[k]=r[k];if(!byId(focus))focus=null;pending=null;
+  setFocus(id);const k=byId(id);if(seek&&!at(k,clock()))jump(k.points[0][0]+.05)}
+async function edit(b){try{if(S.job.live)throw Error('手での修正は、撮影を終えてからできます');v.pause();const r=await api('/api/edit',b);for(const k of ['result','possession','shots','screens','attacks','links','stats','undo'])S[k]=r[k];if(!byId(focus))focus=null;pending=null;
     say({merge:'つなぎました',split:'この時刻で分けました。後半は新しい番号です',swap:'この時刻から入れ替えました',update:'変更しました',shot:b.mark=='none'?'シュートから外しました':'記録しました',undo:'元に戻しました'}[b.op])}
   catch(e){say(e.message,1)}panel();stats();draw()}
 function panel(){const k=byId(focus);$('undo').disabled=!S.undo||S.job.running;$('edit').hidden=!k||mode;if(!k)return;
@@ -171,7 +177,7 @@ function panel(){const k=byId(focus);$('undo').disabled=!S.undo||S.job.running;$
 const ask=(op,m)=>{pending=pending==op?null:op;if(pending){v.pause();say(m)}else status();panel();stats()};
 $('join').onclick=()=>ask('merge','同じ人の軌跡を、コート図の点か下の表から選んでください');
 $('swap').onclick=()=>ask('swap','この時刻から番号が入れ替わっている相手を選んでください');
-$('cut').onclick=()=>edit({op:'split',id:focus,t:v.currentTime});
+$('cut').onclick=()=>edit({op:'split',id:focus,t:clock()});
 $('undo').onclick=()=>edit({op:'undo'});
 // 入力中に別の選手を押すと、確定より先に注目が移る。入力を始めた選手に付ける
 $('nm').onchange=()=>edit({op:'update',id:+$('nm').dataset.id,name:$('nm').value});
@@ -182,9 +188,32 @@ $('heat').onclick=()=>{heat=!heat;draw()};
 $('space').onclick=()=>{space=!space;$('space').setAttribute('aria-pressed',space);draw()};
 $('half').onclick=()=>{half=!half;draw()};
 $('run').onclick=async()=>{if(!sure('run'))return;try{S.job=await api('/api/analyze',{detector:$('det').value});S.job.running=true;buttons();poll()}catch(e){say(e.message,1)}};
-async function poll(){try{const j=await api('/api/job');if(j.running){say(`解析中… ${Math.round(j.progress*100)}%`);return setTimeout(poll,500)}await load();if(j.error)say('解析に失敗しました: '+j.error,1)}catch(e){say(e.message,1)}}
-async function load(){S=await api('/api/state');$('name').textContent=S.name;pts=new Map(S.court.map((c,i)=>[key(...c),S.image[i]]));focus=pending=armed=null;half=!S.court.some(c=>c[0]>14);status();render();if(S.job.running)poll()}
+async function poll(){try{const j=await api('/api/job');if(j.live){if(!S.job.live){if(cam)S.job=j;else return load()}
+    if(j.updates!=S.job.updates){const old=byId(focus),r=await api('/api/state');S=r;$('name').textContent=S.name;pending=null;focus=(old&&S.result?.tracks.find(k=>old.name?k.name==old.name&&k.team==old.team:k.id==old.id)?.id)??null;panel();stats();draw()}else S.job=j;buttons();
+    say(j.updates?`撮影中。${clockText(j.until)} までの速報です`:'撮影中。最初の速報を待っています（はじめは検出器の準備に時間がかかります）');return setTimeout(poll,1000)}
+  if(j.running){say(`解析中… ${Math.round(j.progress*100)}%`);return setTimeout(poll,500)}await load();if(j.error)say('解析に失敗しました: '+j.error,1)}catch(e){say(e.message,1)}}
+const clockText=s=>`${Math.floor(s/60)}分${String(Math.floor(s%60)).padStart(2,'0')}秒`;
+$('cam').onclick=async()=>{if(!navigator.mediaDevices)return say('カメラはHTTPSで開いたときだけ使えます。証明書を付けて起動してください（READMEの「撮影しながら使う」）',1);
+  try{cam=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}})}catch(e){return say('カメラを使えません: '+e.message,1)}
+  v.removeAttribute('src');v.srcObject=cam;await v.play();
+  // 前の撮影と同じ大きさなら、位置合わせをそのまま使える
+  if(S.calibration&&(S.size?.[0]!=v.videoWidth||S.size?.[1]!=v.videoHeight)){S.calibration=null;pts.clear()}
+  status();render()};
+// 録画は1秒ごとの断片にして順に送る。通信が切れても、つながるまで同じ断片を送り直す
+$('rec').onclick=async()=>{
+  if(S.job.live)return recorder?recorder.stop():api('/api/live/stop',{}).catch(e=>say(e.message,1));
+  const type=['video/mp4;codecs=avc1.640028','video/mp4','video/webm;codecs=vp8','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));if(!type)return say('この端末では録画できません',1);
+  try{S.job=await api('/api/live/start?kind='+(type.startsWith('video/mp4')?'mp4':'webm'),{})}catch(e){return say(e.message,1)}
+  S.result=null;S.shots=[];focus=back=null;let n=0,sent=Promise.resolve(),dead=false;const lock=await navigator.wakeLock?.request('screen').catch(()=>null);
+  const push=async(b,i)=>{for(;!dead;){try{const r=await fetch('/api/live/chunk?n='+i,{method:'POST',headers:{'content-type':'application/octet-stream'},body:b});if(r.ok)return;if(r.status==409){dead=true;if(recorder.state=='recording')recorder.stop();return}}catch{}await new Promise(f=>setTimeout(f,1000))}};
+  recorder=new MediaRecorder(cam,{mimeType:type,videoBitsPerSecond:12e6});
+  recorder.ondataavailable=e=>{if(e.data.size){const i=n++;sent=sent.then(()=>push(e.data,i))}};
+  recorder.onstop=async()=>{buttons();say('残りの映像を送っています…');await sent;await lock?.release().catch(()=>{});cam?.getTracks().forEach(t=>t.stop());cam=null;await api('/api/live/stop',{}).catch(e=>say(e.message,1))};
+  recorder.start(1000);render();poll()};
+async function load(){S=await api('/api/state');if(!cam){const u=S.video?'/video?'+encodeURIComponent(S.name):'';if((v.getAttribute('src')||'')!=u){v.srcObject=null;if(u)v.src=u;else v.removeAttribute('src')}}back=null;$('name').textContent=S.name;pts=new Map(S.court.map((c,i)=>[key(...c),S.image[i]]));focus=pending=armed=null;half=!S.court.some(c=>c[0]>14);status();render();if(S.job.running)poll()}
 v.onloadedmetadata=()=>S&&draw();v.onerror=()=>say('この形式の映像はブラウザーで再生できません。H.264のMP4に変換してください',1);v.onseeked=()=>S&&!mode&&draw();
-(function tick(){if(S&&!mode&&!v.paused)draw();requestAnimationFrame(tick)})();
+(function tick(){if(S&&!mode&&(S.job.live?back:!v.paused))draw();requestAnimationFrame(tick)})();
 load().catch(e=>say(e.message,1));
+// 他の端末で撮影が始まったら、見る側も追いかける
+setInterval(async()=>{if(S?.filming&&!cam&&!mode&&!S.job.running)try{if((await api('/api/job')).running)load()}catch{}},3000);
 </script></html>

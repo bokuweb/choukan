@@ -11,6 +11,7 @@ from scipy.optimize import linear_sum_assignment
 import ball
 import flight
 import jersey
+import tactics
 
 LENGTH, WIDTH = 28.0, 15.0  # FIBA (m)。原点は左エンドラインの奥の角
 HALF = 11.0  # 3x3のハーフコートの奥行き(m)。リングは左の1つだけ
@@ -553,52 +554,114 @@ def build_tracks(frames, H, half=False, **options):
     return result
 
 
-def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x: None, on_boxes=lambda t, boxes: None):
-    detect, seen, balls = DETECTORS[detector](path), [], []
-    cap = cv2.VideoCapture(path)
-    total = max(cap.get(cv2.CAP_PROP_FRAME_COUNT), 1)
-    src_fps = cap.get(cv2.CAP_PROP_FPS) or 30
-    frame_width = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280
-    frame_height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
-    rims = hoops(H, (frame_width, frame_height), half)
-    # 飛んでいるボールは、毎秒30コマ・幅1280px程度に抑えた映像で別に探す
-    reader = jersey.Reader()
-    small, every = min(1.0, 1280 / frame_width), max(round(src_fps / 30), 1)
-    size = max((r[2] for r in rims), default=0) / .225 * flight.BALL
-    air = flight.Blobs(size * small, src_fps / every) if size * small >= 6 else None  # 小さすぎると雑音と区別できない
-    nets = flight.Nets(rims, small)
-    i, next_t, duration = 0, 0.0, 0.0
-    while cap.grab():
-        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000  # 可変フレームレート対応
-        if i and t <= 0:
-            t = i / src_fps
-        i, duration = i + 1, t
-        due, chase = t + 1e-6 >= next_t, air is not None and i % every == 0
+def frame_rate(cap):
+    """ブラウザーの録画には、コマ数ではなく時刻の刻み(1000など)が書かれていることがある。"""
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    return fps if 1 <= fps <= 240 else 30
+
+
+class Analyzer:
+    """映像を1コマずつ受け取って溜める。snapshot() はいつでも呼べ、そこまでの分を compile() に渡せる形で返す。"""
+
+    def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None):
+        self.detect, self.H, self.half, self.width, self.fps, self.on_boxes = detect, H, half, size[0], fps, on_boxes
+        self.rims = hoops(H, size, half)
+        self.reader = jersey.Reader()
+        # 飛んでいるボールは、毎秒30コマ・幅1280px程度に抑えた映像で別に探す
+        self.small, self.every = min(1.0, 1280 / self.width), max(round(src_fps / 30), 1)
+        self.ball = max((r[2] for r in self.rims), default=0) / .225 * flight.BALL
+        self.air = flight.Blobs(self.ball * self.small, src_fps / self.every) if self.ball * self.small >= 6 else None  # 小さすぎると雑音と区別できない
+        self.nets = flight.Nets(self.rims, self.small)
+        self.seen, self.balls = [], []
+        self.i, self.t, self.next_t = 0, 0.0, 0.0
+
+    def add(self, t, read):
+        """read: コマの画像を返す関数。使わないコマは読まない"""
+        due, chase = t + 1e-6 >= self.next_t, self.air is not None and self.i % self.every == 0
+        self.i, self.t = self.i + 1, t
         if not due and not chase:
-            continue
-        ok, frame = cap.retrieve()
-        if not ok:
-            continue
+            return
+        frame = read()
+        if frame is None:
+            return
         if chase:
-            reduced = frame if small == 1 else cv2.resize(frame, None, fx=small, fy=small, interpolation=cv2.INTER_AREA)
-            air.add(t, reduced)
-            nets.add(t, reduced)
+            reduced = frame if self.small == 1 else cv2.resize(frame, None, fx=self.small, fy=self.small, interpolation=cv2.INTER_AREA)
+            self.air.add(t, reduced)
+            self.nets.add(t, reduced)
         if not due:
-            continue
-        next_t = max(next_t + 1 / fps, t)
-        boxes, found = detect(frame)
-        balls.append((t, found))
-        on_boxes(t, boxes)
-        seen.append((t, boxes, [shirt_color(frame, b) for b in boxes], [look(frame, b) for b in boxes], [reader.add(jersey.torso(frame, b)) if on_court(foot(H, b), half) else None for b in boxes]))
-        progress(min(i / total, 1))
-    cap.release()
-    read = reader.finish()
-    seen = [(*rest, [None if n is None else read[n] for n in numbers]) for *rest, numbers in seen]
+            return
+        self.next_t = max(self.next_t + 1 / self.fps, t)
+        boxes, found = self.detect(frame)
+        self.balls.append((t, found))
+        self.on_boxes(t, boxes)
+        self.seen.append((t, boxes, [shirt_color(frame, b) for b in boxes], [look(frame, b) for b in boxes],
+                          [self.reader.add(jersey.torso(frame, b)) if on_court(foot(self.H, b), self.half) else None for b in boxes]))
+
+    def finish(self):
+        if self.air:
+            self.air.finish()
+
+    def snapshot(self):
+        # 撮影中は、別のスレッドが add() で書き足している。先に数えた分だけを使う
+        n = len(self.seen)
+        seen, balls, blobs = self.seen[:n], self.balls[:n], self.air.found[:] if self.air else None
+        read = self.reader.read()
+        seen = [(*rest, [None if n is None else read[n] for n in numbers]) for *rest, numbers in seen]
+        return seen, balls, blobs, self.nets.copy(), self.H, self.half, self.rims, self.ball, self.small, self.width, self.t
+
+
+def compile(seen, balls, blobs, nets, H, half, rims, ball_size, small, width, duration):
+    """溜めたものから、軌跡・飛球・ボールの位置を求める。"""
     people = [boxes for _, boxes, *_ in seen]
     feet = [[foot(H, b) for b in boxes] for boxes in people]
     flying = []
-    if air is not None and seen:
-        blobs = [(t, x / small, y / small) for t, x, y in air.finish()]
-        flying = flight.flights(blobs, [t for t, *_ in seen], people, feet, rims, size, nets)
-    return {"duration": duration, "detector": detector, "tracks": build_tracks(seen, H, half), "hoops": rims, "flights": flying,
-            "ball": ball.locate(balls, people, feet, frame_width, flying)}
+    if blobs is not None and seen:
+        blobs = [(t, x / small, y / small) for t, x, y in blobs]
+        flying = flight.flights(blobs, [t for t, *_ in seen], people, feet, rims, ball_size, nets)
+    return {"duration": duration, "tracks": build_tracks(seen, H, half), "hoops": rims, "flights": flying,
+            "ball": ball.locate(balls, people, feet, width, flying)}
+
+
+def keep_teams(tracks, before, near=0.7):
+    """チームのAとBは解析のたびに決まるので、前の結果と逆なら入れ替える。同じ時刻に同じ場所にいた人どうしを比べる。"""
+    votes = 0
+    for old in before:
+        if old["team"] < 0:
+            continue
+        for t, x, y, *_ in old["points"][::20]:
+            d, team = min(((math.dist(p, (x, y)), k["team"]) for k in tracks if k["team"] >= 0 and (p := ball.position(k, t))), default=(9, None))
+            if d <= near:
+                votes += 1 if team == old["team"] else -1
+    return tracks if votes >= 0 else [{**k, "team": 1 - k["team"]} if k["team"] >= 0 else k for k in tracks]
+
+
+def derive(result, half):
+    """保持・パス・シュート・スクリーン・スタッツは保存せず、手で直した後の軌跡から毎回求める。"""
+    if not result:
+        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None}
+    marks = result.get("marks", {})
+    # 人が「シュートではない」とした飛球は、パスとして扱う
+    flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
+    found = ball.possession(result.get("ball", []), result["tracks"], flights)
+    shooters = found.pop("shooters")
+    shots = flight.shots(flights, result["tracks"], marks, HOOPS, shooters, half)
+    screens = tactics.screens(result["tracks"], found["holds"], shots)
+    return {"possession": found, "shots": shots, "screens": screens, "attacks": tactics.attacks(result["tracks"], found, shots, screens),
+            "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens)}
+
+
+def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x: None, on_boxes=lambda t, boxes: None):
+    detect = DETECTORS[detector](path)
+    cap = cv2.VideoCapture(path)
+    total, src_fps = max(cap.get(cv2.CAP_PROP_FRAME_COUNT), 1), frame_rate(cap)
+    size = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280, cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
+    look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes)
+    while cap.grab():
+        t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000  # 可変フレームレート対応
+        if look.i and t <= 0:
+            t = look.i / src_fps
+        look.add(t, lambda: cap.retrieve()[1])
+        progress(min(look.i / total, 1))
+    cap.release()
+    look.finish()
+    return {"detector": detector, **compile(*look.snapshot())}

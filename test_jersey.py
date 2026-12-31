@@ -21,12 +21,12 @@ class JerseyTest(unittest.TestCase):
         reader = jersey.Reader()
         for text in ("4", "7", "10", "23"):
             reader.add(shirt(text))
-        read = reader.finish()
+        read = reader.read()
         self.assertEqual(read[:, :100].argmax(axis=1).tolist(), [4, 7, 10, 23])
         np.testing.assert_allclose(read.sum(axis=1), 1, atol=1e-4)
 
     def test_no_people(self):
-        self.assertEqual(jersey.Reader().finish().shape, (0, 101))
+        self.assertEqual(jersey.Reader().read().shape, (0, 101))
 
     def test_box_outside_the_picture(self):
         self.assertEqual(jersey.torso(np.zeros((50, 50, 3), np.uint8), (60, 60, 80, 90)).shape, (jersey.SIZE, jersey.SIZE, 3))

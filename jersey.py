@@ -1,6 +1,8 @@
 """背番号の読み取り。合成画像だけで学習した小さなモデル(train_jersey.py)を使う。"""
 from pathlib import Path
 
+import math
+
 import cv2
 import numpy as np
 
@@ -65,6 +67,7 @@ class Reader:
     def __init__(self, weights=WEIGHTS):
         import torch
         self.torch, self.net, self.kept = torch, network().eval(), []
+        self.done, self.next = np.zeros((0, 101), np.float32), 256  # 読み終えた分と、次に正規化をやり直す枚数
         self.net.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
 
     def add(self, crop):
@@ -72,10 +75,15 @@ class Reader:
         self.kept.append(cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 95])[1])
         return len(self.kept) - 1
 
-    def finish(self):
-        """預けた順の [番号の確率 x 100, 読めない確率]。"""
-        self.adapt()
-        return plausible(np.concatenate([np.zeros((0, 101), np.float32), *(self._read(self.kept[i:i + 256]) for i in range(0, len(self.kept), 256))]))
+    def read(self):
+        """預けた順の [番号の確率 x 100, 読めない確率]。撮影中に何度呼んでも、読むのは増えた分だけ。"""
+        n = len(self.kept)
+        if n >= self.next:
+            self.adapt()
+            self.done = self.done[:0]
+            self.next = max(4 * self.next, 2 * n) if n < 2048 else math.inf  # 2048枚で合わせたら、もう変えない
+        self.done = np.concatenate([self.done, *(self._read(self.kept[i:min(i + 256, n)]) for i in range(len(self.done), n, 256))])
+        return plausible(self.done.copy())
 
     def adapt(self, enough=256, most=2048):
         """正規化に使う平均と分散を、この映像のものに置き換える。
