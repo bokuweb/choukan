@@ -44,6 +44,18 @@ class BallTest(unittest.TestCase):
         tracks[2]["team"] = -1  # 除外した人は保持者にならない
         self.assertEqual([h["id"] for h in ball.possession(path, tracks)["holds"]], [1, 2])
 
+    def test_shooter_is_on_the_side_that_had_the_ball(self):
+        track = lambda id, team, x: {"id": id, "team": team, "points": [[t / 10, x, 5.0] for t in range(60)]}
+        tracks = [track(1, 0, 4.0), track(2, 1, 5.0), track(3, 0, 9.0)]
+        held = [[t / 10, 0, 0, 1, [[4.0, 5.0]]] for t in range(20)]
+        shot = lambda spot: [{"start": 2.2, "end": 3.0, "hoop": 0, "from": [[spot, 5.0]], "to": [], "by": [[2.2, spot, 5.0]]}]
+        shooter = lambda spot: ball.possession(held, tracks, shot(spot))["shooters"][2.2]
+        self.assertEqual(shooter(5.0), 1)   # 重なって守る人の方が近く見えた
+        self.assertEqual(shooter(20.0), 1)  # 後ろの観客が最も近く見えた
+        self.assertEqual(shooter(9.0), 3)   # 味方が受けてすぐ打った
+        tracks[1] = track(2, 1, 7.0)
+        self.assertEqual(shooter(7.0), 2)   # 離れた相手が打ったなら、奪ったとみなす
+
     def test_holder_kept_while_still_in_reach(self):
         tracks = [track(1, 0, 2.0), track(3, 1, 3.5)]
         both = [[3.5, 5.0], [2.0, 5.0]]

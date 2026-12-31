@@ -142,9 +142,9 @@ def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5)
     seen += [(f[a], f[b], "shot" if a == "start" and f["hoop"] is not None else a) for f in flights for a, b in (("start", "from"), ("end", "to")) if a == "start" or f["hoop"] is None]
     team, runs, shooters = {k["id"]: k["team"] for k in players}, [], {}
 
-    def close(id, spots, t):
+    def close(id, spots, t, limit=3.0):
         p = position(next(k for k in players if k["id"] == id), t, 0.8)
-        return p and any(math.dist(p, spot) <= 3.0 for spot in spots)
+        return p and any(math.dist(p, spot) <= limit for spot in spots)
 
     for t, reach, edge in sorted(seen, key=lambda s: s[0]):
         ids, sure = near_tracks(reach, players, t), bool(edge)
@@ -163,6 +163,13 @@ def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5)
                 ids = [steady[0]]
             by = next((f.get("by") for f in flights if f["start"] == t), None) or []
             ids = next((found for s, *spot in by if (found := near_tracks([spot], players, s))), ids)
+            # 後ろの観客が最も近く見えるときや、手を伸ばした守る人と重なっているときは、持っていた側の人が打ったとみなす
+            recent = [r for r in runs if r[2] - r[1] >= min_hold and t - r[2] <= bridge]
+            had = next((r for r in reversed(recent) if r[2] - r[1] >= 0.5), max(recent, key=lambda r: r[2] - r[1], default=None))
+            if had and not ids:
+                ids = [had[0]]
+            elif had and team[ids[0]] != team[had[0]] and (p := position(next(k for k in players if k["id"] == ids[0]), t, 0.8)) and close(had[0], [p], t, 1.5):
+                ids = [had[0]]
             shooters[t] = ids[0] if ids else None
         if not ids:
             continue
@@ -173,7 +180,14 @@ def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5)
             runs[-1][3] |= sure
         else:
             runs.append([id, t, t, sure])
-    runs = [r for r in runs if r[2] - r[1] >= min_hold or r[3]]  # 横を通過しただけの人を除く
+    whole = []
+    for r in runs:  # 一瞬だけ隣の人と取り違えて細切れになった保持は、短すぎるとして捨てる前につなぐ
+        if len(whole) >= 2 and whole[-2][0] == r[0] and whole[-1][2] - whole[-1][1] < 0.15 and not whole[-1][3] and r[1] - whole[-2][2] <= 0.5:
+            whole.pop()
+            whole[-1][2:] = r[2], whole[-1][3] or r[3]
+        else:
+            whole.append(r)
+    runs = [r for r in whole if r[2] - r[1] >= min_hold or r[3]]  # 横を通過しただけの人を除く
     # 一瞬だけ相手に渡ってすぐ戻るのは、奪い合いより守る人との重なりであることが多い
     runs = [r for i, r in enumerate(runs) if not (0 < i < len(runs) - 1 and r[2] - r[1] < 1.0
             and team[runs[i - 1][0]] == team[runs[i + 1][0]] != team[r[0]])]
