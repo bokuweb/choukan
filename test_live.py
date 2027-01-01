@@ -1,6 +1,7 @@
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -94,6 +95,43 @@ class LiveTest(unittest.TestCase):
     def test_start_needs_live_mode(self):
         with self.assertRaises(HTTPException):
             app.start("mp4")
+
+
+class AnalyzerTest(unittest.TestCase):
+    def look(self, detect):
+        return pl.Analyzer(detect, H, True, (640, 360), 30)
+
+    def test_slow_detection_keeps_the_order(self):
+        def detect(frame):
+            n = int(frame[0, 0, 0])
+            time.sleep(.02 if n % 2 else 0)
+            return [(200 + n, 150, 220 + n, 220)], []
+
+        look = self.look(detect)
+        for i in range(30):
+            look.add(i / 30, lambda: np.full((360, 640, 3), i, np.uint8))
+        look.finish()
+        self.assertEqual([(round(t * 30), boxes[0][0] - 200) for t, boxes, *_ in look.seen], [(i, i) for i in range(0, 30, 3)])
+
+    def test_large_frames_are_reduced_and_boxes_put_back(self):
+        sizes = []
+
+        def detect(frame):
+            sizes.append(frame.shape[:2])
+            return [(200, 150, 220, 220)], [(10, 20, 30, 40, .5)]
+
+        look = pl.Analyzer(detect, H, True, (3840, 2160), 30)
+        look.add(0, lambda: np.zeros((2160, 3840, 3), np.uint8))
+        look.finish()
+        self.assertEqual(sizes, [(1080, 1920)])
+        self.assertEqual(look.seen[0][1], [(400, 300, 440, 440)])
+        self.assertEqual(look.balls[0][1], [(20, 40, 60, 80, .5)])
+
+    def test_failed_detection_is_reported(self):
+        look = self.look(lambda frame: 1 / 0)
+        look.add(0, lambda: np.zeros((360, 640, 3), np.uint8))
+        with self.assertRaises(ZeroDivisionError):
+            look.finish()
 
 
 class TeamTest(unittest.TestCase):

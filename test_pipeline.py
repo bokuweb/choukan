@@ -6,7 +6,8 @@ import pipeline as pl
 
 
 def track(color, start=0, end=10):
-    return {"t": [start, end], "c": [color, color]}
+    t = np.arange(start, end + .1, .5)
+    return {"t": t, "c": [color] * len(t)}
 
 
 class TeamTest(unittest.TestCase):
@@ -14,6 +15,14 @@ class TeamTest(unittest.TestCase):
         yellow, green, black = (200, 122, 178), (180, 94, 157), (60, 134, 118)
         teams = pl.split_teams([track(c) for c in [yellow] * 3 + [green] * 3 + [black] * 2])
         self.assertEqual([len(set(teams[i:i + 3])) for i in (0, 3, 6)], [1, 1, 1])
+        self.assertEqual({teams[0], teams[3]}, {0, 1})
+        self.assertEqual(teams[6], -1)
+
+    def test_time_out_of_sight_does_not_count(self):
+        pink, purple, black = (180, 153, 126), (120, 146, 103), (42, 134, 121)
+        # 桃の断片は最初と最後に映っただけ。ずっといた人と数えると、審判を紫に入れて4対4に見える
+        rare = {"t": np.array([0, .5, 9.5, 10]), "c": [pink] * 4}
+        teams = pl.split_teams([track(c) for c in [pink] * 3 + [purple] * 3 + [black]] + [rare])
         self.assertEqual({teams[0], teams[3]}, {0, 1})
         self.assertEqual(teams[6], -1)
 

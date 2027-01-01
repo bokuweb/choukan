@@ -69,6 +69,8 @@ class Reader:
         self.torch, self.net, self.kept = torch, network().eval(), []
         self.done, self.next = np.zeros((0, 101), np.float32), 256  # 読み終えた分と、次に正規化をやり直す枚数
         self.net.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+        self.device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+        self.net.to(self.device)
 
     def add(self, crop):
         """あとで読む画像を預け、その番号を返す。長い映像でもメモリーを使いすぎないよう圧縮しておく。"""
@@ -106,6 +108,6 @@ class Reader:
     def _read(self, files):
         x = np.stack([cv2.imdecode(f, cv2.IMREAD_COLOR) for f in files])
         with self.torch.inference_mode():
-            out = numbers(self.net(self.torch.from_numpy(x).permute(0, 3, 1, 2).float() / 255 - .5)).numpy()
+            out = numbers(self.net(self.torch.from_numpy(x).to(self.device).permute(0, 3, 1, 2).float() / 255 - .5)).cpu().numpy()
         out[:, :10] *= SINGLE
         return out / out.sum(axis=1, keepdims=True)

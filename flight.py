@@ -40,8 +40,8 @@ class Blobs:
         # 前とも後とも違う場所だけを残すと、動いた跡ではなく今の位置だけになる
         t, now = self.buffer[i]
         d = cv2.min(cv2.absdiff(now, self.buffer[i - self.k][1]), cv2.absdiff(now, self.buffer[after][1]))
-        d = cv2.max(cv2.max(d[..., 0], d[..., 1]), d[..., 2])
-        mask = cv2.morphologyEx((d > 22).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        moved = cv2.bitwise_not(cv2.inRange(d, (0, 0, 0), (22, 22, 22)))  # どれかの色が22より大きく変わった所
+        mask = cv2.morphologyEx(moved, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
         s = self.size
         for (_, _, w, h, area), (x, y) in zip(stats[1:], centers[1:]):
