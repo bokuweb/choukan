@@ -333,5 +333,5 @@ def shots(flights, tracks, marks, spots, shooters, half=False):
         edge = abs(y - hy) - CORNER if abs(x - hx) < 1.415 or (x < hx) == (hx < 14) else d - THREE
         deep = edge > 0
         out.append({"t": f["start"], "end": f["end"], "id": id, "x": round(x, 2), "y": round(y, 2), "distance": round(d, 1),
-                    "points": (3 if deep else 2) - half, "close": abs(edge) <= .5, "mark": mark, "guess": f.get("guess")})
+                    "points": (3 if deep else 2) - half, "far": deep, "close": abs(edge) <= .5, "mark": mark, "guess": f.get("guess")})
     return out

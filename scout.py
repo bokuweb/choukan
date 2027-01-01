@@ -7,13 +7,12 @@ import math
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-from tactics import STEP, Path, result, split
+import report
+from tactics import STEP, Path, losses, result, split
 
 MOVED = 1.5      # m。スクリーナーがこれだけゴールに近づけばロール、離れればポップ
 AFTER = 2.0      # 秒。スクリーンのあと、動きを見る時間
 RETURN = 4.0     # 秒。ギブ&ゴーで、出してから受け直すまで
-NEAR = 1.3       # m。受け渡しがこれより近ければハンドオフ
-DRIVEN = 3.0     # m。続けてゴールへこれだけ近づけばドライブ
 RANGE = 7.5      # m。ゴールからこの距離までを、打てる場所とみなす
 FREE = 3.0       # m。相手がこれより遠ければフリー
 HELP = 0.4       # ボールから1m離れるごとに、これだけ(m)離れて守ってもよい。パスが飛ぶ間に詰められる
@@ -68,18 +67,14 @@ def plays(attack, screens, possession, shots, paths, hoop):
         if own(s["by"]) and inside(s["t"]):
             found.append({"roll": "ピック&ロール", "pop": "ピック&ポップ", None: "スクリーン"}[s["kind"]])
     for a in moves:
-        p, q = paths[a["from"]].at(a["t"]), paths[a["to"]].at(a["end"])
-        if p and q and math.dist(p, q) <= NEAR and a["end"] - a["t"] <= .6:
+        p = paths[a["from"]].at(a["t"])
+        if report.handoff(a, paths):
             found.append("ハンドオフ")
         back = next((b for b in moves if b["to"] == a["from"] and b["from"] == a["to"] and 0 < b["end"] - a["t"] <= RETURN), None)
         if back and p and (r := paths[a["from"]].at(back["end"])) and math.dist(p, hoop) - math.dist(r, hoop) >= 2.0:
             found.append("ギブ&ゴー")
-    for h in possession["holds"]:
-        if own(h["id"]) and inside(h["start"]):
-            away = [math.dist(p, hoop) for n in range(round((h["end"] - h["start"]) / STEP) + 1) if (p := paths[h["id"]].at(h["start"] + n * STEP))]
-            # 2秒のあいだに続けて近づいた距離
-            if any(away[i] - min(away[i:i + 20]) >= DRIVEN for i in range(len(away))) and min(away) <= 4.0:
-                found.append("ドライブ")
+    if report.drives(attack, possession, shots, paths, hoop):
+        found.append("ドライブ")
     if not moves and not found and attack["tries"] and attack["end"] - attack["t"] >= 3:
         found.append("1対1")
     return list(dict.fromkeys(found))
@@ -261,11 +256,12 @@ def paths_of(tracks):
     return {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"]}
 
 
-def study(tracks, possession, shots, screens, attacks, names, hidden, hoops, half):
+def study(tracks, possession, shots, screens, attacks, names, hidden, hoops, half, types=()):
     """derive() から呼ぶ。screens、shots、attacks に書き足し、守備のずれと成績を返す。
 
     names: 人が攻撃に付けた名前 [{"t", "name"}]。t は攻撃の真ん中の時刻なので、軌跡を直して始まりが少し動いても外れない
     hidden: 人が「違う」とした守備のずれの時刻
+    types: 人が直した攻撃の種類。report.study を参照
     """
     paths = paths_of(tracks)
     aim = lambda a: goal(a, shots, paths, hoops, half)
@@ -273,12 +269,13 @@ def study(tracks, possession, shots, screens, attacks, names, hidden, hoops, hal
         near = min(attacks, key=lambda a: max(a["t"] - s["t"], s["t"] - a["end"], 0), default=None)
         s.update(after_screen(s, paths, aim(near) if near else hoops[0], possession["moves"], shots))
     places = spots(shots, paths, hoops, half)
+    runs = report.study(attacks, possession, shots, screens, paths, aim, types, half, losses(tracks, possession, attacks))
     found = []
     for a in attacks:
         a["plays"] = plays(a, screens, possession, shots, paths, aim(a))
         a["name"] = next((n["name"] for n in reversed(names) if a["t"] <= n["t"] <= a["end"]), "")
         found += lapses(a, possession, shots, paths, aim(a), half)
-    return {"lapses": [x for x in found if not any(abs(x["t"] - t) <= .5 for t in hidden)], "spots": places, "worth": worth(attacks)}
+    return {"lapses": [x for x in found if not any(abs(x["t"] - t) <= .5 for t in hidden)], "spots": places, "worth": worth(attacks), "drives": runs}
 
 
 def alike(t, tracks, shots, attacks, hoops, half, most=6):

@@ -154,53 +154,56 @@ def below(x, y, tracks, t, far=3.0, side=0.8):
     return []
 
 
-def shooters_of(ball, tracks, flights, min_hold=0.3, bridge=1.5):
-    """シュートを打った人 {放した時刻: 番号}。その時点までに持っていた人を手がかりにする。"""
-    players = [k for k in tracks if k["team"] >= 0]
-    seen = [(t, [s[:2] for s in reach if len(s) < 3 or s[2] <= REACH], False) for t, _, _, _, reach in ball if not any(f["start"] < t < f["end"] for f in flights)]
-    seen += [(f[a], f[b], "shot" if a == "start" and f["hoop"] is not None else a) for f in flights for a, b in (("start", "from"), ("end", "to")) if a == "start" or f["hoop"] is None]
-    team, runs, shooters = {k["id"]: k["team"] for k in players}, [], {}
+SIDE, LAST = 3.0, 0.8  # 秒。打つ前のこの間に長く持っていた側が打ったとし、その側で直前に最も近かった人を選ぶ
+BESIDE, GONE = 1.5, 3.0  # m。放した所からこれより離れている人は打っていない。跳んで見失った人は、最後に見えた所から広めに取る
 
-    def close(id, spots, t, limit=3.0):
-        p = position(next(k for k in players if k["id"] == id), t, 0.8)
-        return p and any(math.dist(p, spot) <= limit for spot in spots)
 
-    for t, reach, edge in sorted(seen, key=lambda s: s[0]):
-        ids, sure = near_tracks(reach, players, t), bool(edge)
-        if edge and runs:
-            last = runs[-1][0]
-            if edge == "end":  # 競り合いで受けた人が決めにくいときは、投げた人の味方とみなす
-                ids.sort(key=lambda id: (id == last, team[id] != team[last]))
-            elif edge == "start" and t - runs[-1][2] <= bridge and last not in ids:
-                # 投げた人が守る人の陰に隠れていても、直前まで持っていた人が近くにいればその人とする
-                if close(last, reach, t):
-                    ids = [last]
-        if edge == "shot":
-            # 跳んだ人は見失いやすく、最も近い軌跡が別人のことがある。直前まで安定して持っていた人を優先する
-            steady = next((r for r in reversed(runs) if r[2] - r[1] >= 1.0), None)
-            if steady and t - steady[2] <= bridge and close(steady[0], reach, t):
-                ids = [steady[0]]
-            by = next((f.get("by") for f in flights if f["start"] == t), None) or []
-            ids = next((found for s, x, y, *_ in by if (found := near_tracks([(x, y)], players, s))), ids)
-            if not ids:
-                ids = next((found for s, x, y, *air in by if any(air) and (found := below(x, y, players, s))), [])
-            # 後ろの観客が最も近く見えるときや、手を伸ばした守る人と重なっているときは、持っていた側の人が打ったとみなす
-            recent = [r for r in runs if r[2] - r[1] >= min_hold and t - r[2] <= bridge]
-            had = next((r for r in reversed(recent) if r[2] - r[1] >= 0.5), max(recent, key=lambda r: r[2] - r[1], default=None))
-            if had and not ids:
-                ids = [had[0]]
-            elif had and team[ids[0]] != team[had[0]] and (p := position(next(k for k in players if k["id"] == ids[0]), t, 0.8)) and close(had[0], [p], t, 1.5):
-                ids = [had[0]]
-            shooters[t] = ids[0] if ids else None
-        if not ids:
-            continue
-        # 密集で一瞬だけ隣の人に移るのを防ぐため、直前の保持者がまだ届くなら優先する
-        id = runs[-1][0] if edge not in ("end", "shot") and runs and runs[-1][0] in ids and t - runs[-1][2] <= bridge else ids[0]
-        if runs and runs[-1][0] == id and t - runs[-1][2] <= bridge:
-            runs[-1][2] = t
-            runs[-1][3] |= sure
-        else:
-            runs.append([id, t, t, sure])
+def shooters_of(ball, tracks, flights):
+    """シュートを打った人 {放した時刻: 番号}。
+
+    放した瞬間は、手を伸ばした守る人の方がボールに近く見えることが多い。先に、しばらく持っていた側を決める。
+    """
+    players = {k["id"]: k for k in tracks if k["team"] >= 0}
+    team, shooters = {id: k["team"] for id, k in players.items()}, {}
+    seen = [(t, _nearby(reach, players.values(), t), max(WEAK, min(conf / CLEAR, 1))) for t, _, _, conf, reach in ball if not any(f["start"] < t < f["end"] for f in flights)]
+    shots = [f for f in flights if f["hoop"] is not None]
+    for f in shots:
+        t0, before = f["start"], max((g["end"] for g in shots if g["end"] <= f["start"]), default=-math.inf)
+        side, near = [0.0, 0.0], Counter()
+        for t, people, weight in seen:
+            if not max(t0 - SIDE, before) <= t <= t0 + 0.02:
+                continue
+            least = [9, 9]
+            for id, d in people.items():
+                if id is not None:
+                    least[team[id]] = min(d, least[team[id]])
+                    if t >= t0 - LAST:
+                        near[id] += weight * max(0, 1 - d / NEARBY)
+            for s in (0, 1):
+                side[s] += weight * max(0, 1 - least[s] / REACH)
+        for id, d in _nearby(f["from"], players.values(), t0).items():
+            if id is not None:
+                near[id] += 2 * max(0, 1 - d / NEARBY)
+                side[team[id]] += 0.01 * max(0, 1 - d / NEARBY)
+        # ボールの真下にいた人。跳んだ人は足元が実際より遠くへ投影される
+        by = f.get("by") or []
+        under = next((found for t, x, y, *_ in by if (found := near_tracks([(x, y)], tracks, t))), [])
+        under = under or next((found for t, x, y, *air in by if any(air) and (found := below(x, y, list(players.values()), t))), [])
+        for id in under[:1]:
+            near[id] += 1
+            side[team[id]] += 0.02
+        spots = [s[:2] for s in f["from"]] + [s[1:3] for s in by]
+
+        def close(id):
+            limit = BESIDE if position(players[id], t0) else GONE
+            p = position(players[id], t0, 0.8)
+            return p and any(math.dist(p, s) <= limit for s in spots)
+
+        ids = [id for id, v in near.most_common() if v > 0]
+        ids = [id for id in ids if close(id)] or ids
+        had = int(side[1] > side[0])
+        ids = [id for id in ids if team[id] == had] or ids
+        shooters[t0] = ids[0] if ids else None
     return shooters
 
 
@@ -302,14 +305,11 @@ def _carriers(ball, players, flights, shooters, bridge, min_hold):
     return [r for r in runs if r[2] - r[1] >= min_hold or any(r[1] - 0.15 <= e <= r[2] + 0.15 for e in edges)]
 
 
-def possession(ball, tracks, flights=(), wide=None, min_hold=0.3, bridge=1.5, max_pass=2.5):
-    """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。
-
-    wide: 打った人を決めるのに使うボールの軌跡。なければ ball と同じ
-    """
+def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5):
+    """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。"""
     players = [k for k in tracks if k["team"] >= 0]
     team = {k["id"]: k["team"] for k in players}
-    shooters = shooters_of(wide or ball, tracks, flights, min_hold, bridge)
+    shooters = shooters_of(ball, tracks, flights)
     runs = _carriers(ball, players, flights, shooters, bridge, min_hold)
     holds = []
     for id, a, b in runs:

@@ -178,5 +178,19 @@ class CloseupTest(unittest.TestCase):
         self.assertEqual(look.seen[0][1], [])  # 人は全体の方だけを使う
 
 
+class AdoptTest(unittest.TestCase):
+    def test_fragment_joins_the_only_player_who_was_missing(self):
+        k = lambda id, name, spans, x, team=0: {"id": id, "team": team, "name": name, "distance": 0, "seconds": 0, "points": [[n / 10, x, 5.0] for a, b in spans for n in range(a, b)]}
+        tracks = lambda x: [k(1, "#1", [(0, 100), (150, 300)], 2.0), k(2, "#2", [(0, 300)], 2.5), k(3, "", [(105, 145)], x)]
+        out = pl.adopt(tracks(2.2))
+        self.assertEqual([t["id"] for t in out], [1, 2])
+        self.assertEqual(len(out[0]["points"]), 290)
+        self.assertGreater(out[0]["seconds"], 28)
+        self.assertEqual(len(pl.adopt(tracks(12.0))), 3)  # 遠すぎて同じ人ではない
+        both = tracks(2.2)
+        both[1]["points"] = [p for p in both[1]["points"] if not 10 <= p[0] < 15]
+        self.assertEqual(len(pl.adopt(both)), 3)  # どちらの人か決められない
+
+
 if __name__ == "__main__":
     unittest.main()

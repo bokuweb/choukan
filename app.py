@@ -4,6 +4,7 @@ import hashlib
 import json
 import secrets
 import socket
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,10 +17,13 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 import edits
 import live
 import pipeline as pl
+import reel
+import report
 
 ROOT = Path(__file__).parent
 app = FastAPI()
@@ -35,6 +39,7 @@ source = None  # 撮影中の録画
 detector = None  # 準備中の検出器
 history = []  # 元に戻す用。起動中だけ保持する
 lock = threading.Lock()
+cutting = threading.Lock()  # 動画の書き出しは1つずつ
 
 
 class Calibration(BaseModel):
@@ -49,7 +54,7 @@ class Analysis(BaseModel):
 
 
 class Edit(BaseModel):
-    op: Literal["merge", "split", "swap", "update", "shot", "play", "hide", "undo"]
+    op: Literal["merge", "split", "swap", "update", "shot", "play", "type", "period", "hide", "undo"]
     id: int = 0
     other: int = 0
     t: float = 0
@@ -57,6 +62,10 @@ class Edit(BaseModel):
     team: int | None = None  # 0, 1 = チーム / -1 = 除外
     mark: Literal["made", "miss", "none"] | None = None  # none = シュートではない
     kind: Literal["screen", "lapse"] | None = None  # hide のとき、どの候補か
+
+
+class Reel(BaseModel):
+    clips: list[tuple[float, float]]
 
 
 def store_for(video):
@@ -113,7 +122,7 @@ def get_video():
 
 @app.get("/api/state")
 def state():
-    return {**project, "name": video.name if video else "撮影の準備", "video": video is not None and not job["live"], "filming": filming, "landmarks": pl.LANDMARKS, "half_landmarks": pl.HALF_LANDMARKS, "calibration": calibration(), **derived(), "job": job, "undo": len(history)}
+    return {**project, "name": video.name if video else "撮影の準備", "video": video is not None and not job["live"], "filming": filming, "kinds": report.KINDS, "landmarks": pl.LANDMARKS, "half_landmarks": pl.HALF_LANDMARKS, "calibration": calibration(), **derived(), "job": job, "undo": len(history)}
 
 
 @app.get("/api/job")
@@ -152,13 +161,16 @@ def analyze(a: Analysis):
         if len(project["image"]) < 4:
             raise HTTPException(400, "先に位置合わせをしてください")
         H, _ = pl.fit_homography(project["image"], project["court"])
-        half, before = project["half"], (project["result"] or {}).get("tracks", [])
+        old = project["result"] or {}
+        half, before = project["half"], old.get("tracks", [])
         job.update(running=True, progress=0.0, error=None)
 
     def run():
         try:
             result = pl.analyze(str(video), H, a.detector, half, progress=lambda p: job.update(progress=p))
             result["tracks"] = pl.keep_teams(result["tracks"], before)
+            if old.get("periods"):  # 映像の時刻なので、軌跡が変わってもそのまま使える
+                result["periods"] = old["periods"]
             with lock:
                 project["result"] = result
                 history.clear()
@@ -291,6 +303,18 @@ def edit(e: Edit):
                 name = (e.name or "").strip()[:20]
                 rest = [p for p in result.get("plays", []) if not attack["t"] <= p["t"] <= attack["end"]]
                 new = {**result, "plays": rest + [{"t": round((attack["t"] + attack["end"]) / 2, 3), "name": name}] * bool(name), "edited": True}
+            elif e.op == "type":
+                attack = next((a for a in derived()["attacks"] if a["t"] - .01 <= e.t <= a["end"] + .01), None)
+                if not attack:
+                    raise ValueError("攻撃がありません")
+                if e.name and e.name not in report.KINDS:
+                    raise ValueError("攻撃の種類がありません")
+                rest = [p for p in result.get("types", []) if not attack["t"] <= p["t"] <= attack["end"]]
+                new = {**result, "types": rest + [{"t": round((attack["t"] + attack["end"]) / 2, 3), "type": e.name}] * bool(e.name), "edited": True}
+            elif e.op == "period":
+                if e.t <= 0:
+                    raise ValueError("最初のピリオドは、映像の始まりからです")
+                new = {**result, "periods": report.periods(result.get("periods", []), e.t)}
             elif e.op == "hide":
                 if not e.kind:
                     raise ValueError("候補の種類がありません")
@@ -311,6 +335,26 @@ def edit(e: Edit):
         project["result"] = new
         save()
         return {"result": project["result"], **derived(), "undo": len(history)}
+
+
+@app.post("/api/reel")
+def make_reel(r: Reel):
+    """選んだ場面をつないだ動画"""
+    if video is None or job["live"]:
+        raise HTTPException(409, "撮影を終えてから書き出してください")
+    if not 1 <= len(r.clips) <= 300 or any(not 0 <= a < b <= a + 120 for a, b in r.clips):
+        raise HTTPException(400, "場面の選び方が正しくありません")
+    if not cutting.acquire(blocking=False):
+        raise HTTPException(409, "別の動画を書き出しています")
+    out = Path(tempfile.mkstemp(suffix=".mp4")[1])
+    try:
+        reel.cut(video, r.clips, out)
+    except Exception as x:
+        out.unlink(missing_ok=True)
+        raise HTTPException(400, str(x) if isinstance(x, ValueError) else f"書き出せませんでした: {type(x).__name__}")
+    finally:
+        cutting.release()
+    return FileResponse(out, media_type="video/mp4", background=BackgroundTask(out.unlink, missing_ok=True))
 
 
 def address():

@@ -111,6 +111,36 @@ class StatsTest(unittest.TestCase):
         self.assertEqual([s["players"]["2"][k] for k in ("points", "tries", "unknown")], [0, 1, 1])
         self.assertEqual(s["players"]["3"]["rebounds"], 0)
 
+    def test_percentages_and_which_side_rebounded(self):
+        shots = [{"t": 3.5, "end": 4.2, "id": 2, "points": 2, "far": True, "mark": None, "guess": "miss"},
+                 {"t": 7.0, "end": 7.6, "id": 2, "points": 1, "far": False, "mark": None, "guess": "made"},
+                 {"t": 9.0, "end": 9.6, "id": 2, "points": 1, "far": False, "mark": None, "guess": None}]
+        s = tactics.stats(self.tracks, self.possession, shots, [])
+        self.assertEqual([s["players"]["2"][k] for k in ("rate", "near_rate", "far_rate", "worth")], [50.0, 100.0, 0.0, 0.5])
+        self.assertEqual([s["players"]["3"][k] for k in ("rebounds", "offensive", "defensive", "rate", "worth")], [1, 0, 1, None, None])
+        self.assertEqual([t["offensive_rate"] for t in s["teams"]], [0.0, None])
+        self.assertEqual(s["teams"][1]["defensive_rate"], 100.0)
+
+    def test_tipped_ball_is_not_a_rebound(self):
+        shot = self.shot(None, "miss")[0]
+        holds = [{"id": 1, "start": 4.4, "end": 4.5}, {"id": 3, "start": 5, "end": 6}]
+        self.assertEqual(tactics.rebounder(shot, None, holds)["id"], 3)
+        self.assertIsNone(tactics.rebounder(shot, {"t": 4.8}, holds))  # その前に打ち直した
+
+    def test_turnover_needs_a_rival_who_runs_off(self):
+        attack = lambda team, t, end, result: {"team": team, "t": t, "end": end, "result": result}
+        holds = {"holds": [{"id": 1, "start": 0, "end": 7}, {"id": 2, "start": 7.3, "end": 12}], "moves": []}
+        attacks = [attack(0, 0, 7, "lost"), attack(1, 7.3, 12, "miss")]
+        path = lambda id, team, at: {"id": id, "team": team, "points": [[n / 10, *at(n / 10)] for n in range(130)]}
+        runner = lambda speed: [path(1, 0, lambda t: (8, 7)), path(2, 1, lambda t: (7, 7 - max(0, t - 7) * speed))]
+        self.assertEqual(tactics.losses(runner(2.0), holds, attacks), [(1, 2, 7)])
+        self.assertEqual(tactics.losses(runner(0.1), holds, attacks), [])  # 立ったまま渡すチェックボール
+        self.assertEqual(tactics.losses(runner(2.0), holds, [attack(0, 4, 7, "lost"), attacks[1]]), [])
+
+    def test_fast_ignores_a_single_jump(self):
+        points = [[n / 10, n * .2 + (3 if n == 500 else 0), 0] for n in range(1000)]
+        self.assertAlmostEqual(tactics.fastest(points), 2.0, delta=.1)
+
 
 if __name__ == "__main__":
     unittest.main()
