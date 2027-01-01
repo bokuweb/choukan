@@ -309,6 +309,24 @@ def flights(blobs, times, people, feet, hoops, size, nets=None):
     return out
 
 
+LINE = 5.8       # m。エンドラインからフリースローラインまで
+
+
+def free_throw(track, t, hoop, tracks):
+    """フリースローか。ラインの中央で2秒ほとんど動かず、相手が離れているところから打ったもの。
+
+    屋外2試合では、フリースロー4本の動いた幅は0.15m以内、同じくらいの距離のほかのシュートは1.7m以上だった。
+    """
+    still = [p for p in track["points"] if t - 2.3 <= p[0] <= t - .3]
+    if len(still) < 10 or still[-1][0] - still[0][0] < 1.5:
+        return False
+    x, y = np.median([p[1:3] for p in still], axis=0)
+    line = LINE if hoop[0] < 14 else 28 - LINE
+    if abs(x - line) > .8 or abs(y - hoop[1]) > .8 or max(math.dist(p[1:3], (x, y)) for p in still) > .5:
+        return False
+    return all(math.dist(p[1:3], (x, y)) > 1.8 for k in tracks if k["team"] == 1 - track["team"] for p in k["points"] if t - .5 <= p[0] <= t - .1)
+
+
 def shots(flights, tracks, marks, spots, shooters, half=False):
     """シュート一覧。打った人(shooters)は ball.possession が軌跡から毎回求めるので、番号の手修正に追従する。
 
@@ -321,9 +339,11 @@ def shots(flights, tracks, marks, spots, shooters, half=False):
             continue
         id = shooters.get(f["start"])
         x, y = f["from"][0]
+        free = False
         if id is not None:
             # 跳ぶと足元の投影が奥へずれるので、踏み切る前の位置を使う
             k = next(k for k in tracks if k["id"] == id)
+            free = free_throw(k, f["start"], spots[f["hoop"]], tracks)
             before = [p[1:] for p in k["points"] if f["start"] - .6 <= p[0] <= f["start"] - .2]
             if before:
                 x, y = np.median(before, axis=0).tolist()
@@ -331,7 +351,22 @@ def shots(flights, tracks, marks, spots, shooters, half=False):
         d = math.dist((x, y), (hx, hy))
         # ラインまでの距離(m)。正なら外側。ゴール横ではラインがまっすぐになる
         edge = abs(y - hy) - CORNER if abs(x - hx) < 1.415 or (x < hx) == (hx < 14) else d - THREE
-        deep = edge > 0
+        deep = edge > 0 and not free
         out.append({"t": f["start"], "end": f["end"], "id": id, "x": round(x, 2), "y": round(y, 2), "distance": round(d, 1),
-                    "points": (3 if deep else 2) - half, "close": abs(edge) <= .5, "mark": mark, "guess": f.get("guess")})
+                    "points": 1 if free else (3 if deep else 2) - half, "free": free, "far": deep, "close": abs(edge) <= .5 and not free, "mark": mark, "guess": f.get("guess")})
     return out
+
+
+def retype(shots, attacks, types, team, half):
+    """人が攻撃の種類を直したとき、最後のシュートをフリースローにする、またはフリースローでなくす。変えたら True。team: {選手の番号: チーム}"""
+    changed = False
+    for a in attacks:
+        said = next((f["type"] for f in reversed(types) if a["t"] <= f["t"] <= a["end"]), None)
+        own = [s for s in shots if a["t"] - .01 <= s["t"] <= a["end"] + .01 and team.get(s["id"], a["team"]) == a["team"]]
+        if said is None or not own or own[-1]["free"] == (said == "フリースロー"):
+            continue
+        s, changed = own[-1], True
+        s["free"] = said == "フリースロー"
+        s["far"], s["close"] = s["far"] and not s["free"], False
+        s["points"] = 1 if s["free"] else (3 if s["far"] else 2) - half
+    return changed

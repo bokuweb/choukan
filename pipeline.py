@@ -1,4 +1,5 @@
 """固定カメラ映像 -> コート座標の軌跡。LLMは使わない。"""
+import bisect
 import heapq
 import itertools
 import math
@@ -11,8 +12,10 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 import ball
+import edits
 import flight
 import jersey
+import scout
 import tactics
 
 LENGTH, WIDTH = 28.0, 15.0  # FIBA (m)。原点は左エンドラインの奥の角
@@ -540,6 +543,38 @@ def path_length(t, p, max_gap=1.0):
     return float(step[np.diff(t) <= max_gap].sum())
 
 
+def adopt(tracks, share=0.25, fast=7.0, seen=0.7, long=3.0):
+    """名前のない短い断片を、その間だけ見失っていた選手の軌跡に足す。行き先が1人に決まるものだけ。
+
+    share: 両方が映っている割合の上限。fast: 前後の位置から届く速さ(m/秒)
+    seen, long: 「1人だけいない」とみなす、ほかの味方が映っている割合と、断片の長さ(秒)
+    """
+    for part in [k for k in tracks if k["team"] >= 0 and not k["name"]]:
+        fit = []
+        for k in tracks:
+            if k["team"] != part["team"] or not k["name"]:
+                continue
+            times = [p[0] for p in k["points"]]
+            there = set(times)
+            new = [p for p in part["points"] if p[0] not in there]
+            if not new or 1 - len(new) / len(part["points"]) > share:
+                continue
+            a, b = bisect.bisect_left(times, new[0][0]), bisect.bisect_left(times, new[-1][0])
+            ends = [(new[0], k["points"][a - 1])] * (a > 0) + [(new[-1], k["points"][min(b, len(times) - 1)])] * (b < len(times))
+            # ほかの味方が見えていて1人だけいないなら、直前に別の人と取り違えて位置が離れていても、その人とみなす
+            span = {p[0] for p in part["points"]}
+            others = [len(span & {p[0] for p in m["points"]}) / len(span) for m in tracks if m is not k and m["team"] == k["team"] and m["name"]]
+            only = len(others) >= 2 and min(others) >= seen and part["points"][-1][0] - part["points"][0][0] >= long
+            if only or all(math.dist(p[1:], q[1:]) <= 1.5 + fast * abs(p[0] - q[0]) for p, q in ends):
+                fit.append((k, new))
+        if len(fit) == 1:
+            k, new = fit[0]
+            k["points"] = sorted(k["points"] + new)
+            edits.measure(k)
+            tracks.remove(part)
+    return tracks
+
+
 def build_tracks(frames, H, half=False, **options):
     """frames: (時刻, 箱, 服の色, 色の分布, 背番号の確率) の列。検出と切り離してあるので、保存した検出で調整できる。"""
     tracker = Tracker(**options)
@@ -562,7 +597,7 @@ def build_tracks(frames, H, half=False, **options):
             "distance": round(path_length(t, p), 2), "seconds": round(float(gaps[gaps <= 1.0].sum()), 2),
             "points": [[round(float(a), 3), round(float(x), 3), round(float(y), 3)] for a, (x, y) in zip(t, p)],
         })
-    return result
+    return adopt(result)
 
 
 def frame_rate(cap):
@@ -619,7 +654,44 @@ def opened(path):
     return Deep(path, cap) if deep(cap) else cap
 
 
+def closeups(H, size, half=False, up=4.0, wide=1.5, lap=0.04):
+    """ボールを大きいまま探すための、コートのまわりを横に分けた範囲 [(x1, y1, x2, y2)]。
+
+    up: コートの奥の端から上へ含める高さ(m)。wide: 1枚の横縦比の上限。lap: 継ぎ目の重なり(幅に対する比)
+    """
+    back, (w, h) = np.linalg.inv(H), size
+    grid = np.array([(x, y) for x in np.linspace(0, HALF if half else LENGTH, 29) for y in np.linspace(0, WIDTH, 16)])
+    seen = project(back, grid)
+    inside = (seen >= 0).all(1) & (seen[:, 0] <= w) & (seen[:, 1] <= h)  # 手前の角は画面の外のことがある
+    if not inside.any():
+        return []
+    seen, grid = seen[inside], grid[inside]
+    far = seen[:, 1].argmin()
+    # 奥行きの向きは縮んで見えるので、長く見える方を、その場所の1mとする
+    meter = max(math.dist(seen[far], p) for p in project(back, grid[far] + np.array([(.5, 0), (0, .5)]))) * 2
+    (x1, y1), (x2, y2) = seen.min(0), seen.max(0)
+    x1, y1, x2, y2 = max(0, x1 - meter), max(0, y1 - up * meter), min(w, x2 + meter), min(h, y2 + meter)
+    if x2 - x1 < 64 or y2 - y1 < 64:
+        return []
+    n = max(1, math.ceil((x2 - x1) / (y2 - y1) / wide))
+    step, more = (x2 - x1) / n, lap * (x2 - x1) / 2 if n > 1 else 0
+    return [tuple(round(v) for v in (max(x1, x1 + i * step - more), y1, min(x2, x1 + (i + 1) * step + more), y2)) for i in range(n)]
+
+
+def together(balls, near=0.6):
+    """全体と拡大の両方で見つかった同じボールを、信頼度の高い方だけにする。"""
+    kept = []
+    for b in sorted(balls, key=lambda b: -b[4]):
+        x, y = ball.center(b)
+        if not any(math.dist((x, y), ball.center(k)) <= near * max(k[2] - k[0], k[3] - k[1], b[2] - b[0]) for k in kept):
+            kept.append(b)
+    return kept
+
+
 WIDE = 1920  # px。これより大きいコマは、先になめらかに縮める。検出器は間引いて縮めるので、4Kのままではボールがつぶれる
+
+
+CLOSE = 1000  # px。拡大して探すときの1枚の長辺
 
 
 class Analyzer:
@@ -628,7 +700,8 @@ class Analyzer:
     人とボールの検出と、毎コマの飛球探しは、それぞれ別のスレッドで進める。結果の順は、1つずつ行ったときと変わらない。
     """
 
-    def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None):
+    def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None, close=False):
+        self.parts = closeups(H, size, half) if close else []
         self.detect, self.H, self.half, self.width, self.fps, self.on_boxes = detect, H, half, size[0], fps, on_boxes
         self.rims = hoops(H, size, half)
         self.reader = jersey.Reader()
@@ -652,6 +725,8 @@ class Analyzer:
         frame = read()
         if frame is None:
             return
+        # 縮めると小さなボールはつぶれるので、縮める前のコマからも切り出す
+        parts = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in self.parts] if due else []
         if self.less < 1:
             frame = cv2.resize(frame, None, fx=self.less, fy=self.less, interpolation=cv2.INTER_AREA)
         if chase:
@@ -662,7 +737,16 @@ class Analyzer:
             return
         self.next_t = max(self.next_t + 1 / self.fps, t)
         self._collect()
-        self.waiting = t, frame, self.finder.submit(self.detect, frame)
+        self.waiting = t, frame, self.finder.submit(self._find, frame, parts)
+
+    def _find(self, frame, parts):
+        near, balls = self.detect(frame)
+        for part, (x, y, *_) in zip(parts, self.parts):
+            k = min(1.0, CLOSE / max(part.shape[:2]))
+            small = np.ascontiguousarray(part) if k == 1 else cv2.resize(part, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            # ボールだけを使う。人は切れ目で分かれたり、二重に見つかったりする
+            balls += [(*((v / k + o) * self.less for v, o in zip(b[:4], (x, y, x, y))), b[4]) for b in self.detect(small)[1]]
+        return near, together(balls) if parts else balls
 
     def _chase(self, t, frame):
         k = self.small / self.less
@@ -729,16 +813,21 @@ def keep_teams(tracks, before, near=0.7):
 def derive(result, half):
     """保持・パス・シュート・スクリーン・スタッツは保存せず、手で直した後の軌跡から毎回求める。"""
     if not result:
-        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None}
+        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None, "lapses": [], "spots": [[], []], "worth": [[], []], "drives": []}
     marks = result.get("marks", {})
     # 人が「シュートではない」とした飛球は、パスとして扱う
     flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
     found = ball.possession(result.get("ball", []), result["tracks"], flights)
     shooters = found.pop("shooters")
     shots = flight.shots(flights, result["tracks"], marks, HOOPS, shooters, half)
-    screens = tactics.screens(result["tracks"], found["holds"], shots)
-    return {"possession": found, "shots": shots, "screens": screens, "attacks": tactics.attacks(result["tracks"], found, shots, screens),
-            "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens)}
+    hidden = result.get("hidden", {})  # 人が「違う」とした候補の時刻
+    screens = [s for s in tactics.screens(result["tracks"], found["holds"], shots) if not any(abs(s["t"] - t) <= .5 for t in hidden.get("screen", []))]
+    attacks = tactics.attacks(result["tracks"], found, shots, screens)
+    if flight.retype(shots, attacks, result.get("types", []), {k["id"]: k["team"] for k in result["tracks"]}, half):  # 点が変わるので数え直す
+        attacks = tactics.attacks(result["tracks"], found, shots, screens)
+    more = scout.study(result["tracks"], found, shots, screens, attacks, result.get("plays", []), hidden.get("lapse", []), HOOPS, half, result.get("types", []))
+    return {"possession": found, "shots": shots, "screens": screens, "attacks": attacks, **more,
+            "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens, attacks)}
 
 
 def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x: None, on_boxes=lambda t, boxes: None):
@@ -746,7 +835,7 @@ def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x:
     cap = opened(path)
     total, src_fps = max(cap.get(cv2.CAP_PROP_FRAME_COUNT), 1), frame_rate(cap)
     size = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280, cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
-    look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes)
+    look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes, close=detector == "rfdetr")
     while cap.grab():
         t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000  # 可変フレームレート対応
         if look.i and t <= 0:

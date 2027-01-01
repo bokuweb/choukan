@@ -18,8 +18,14 @@ BESIDE = 1.5     # m。止まった味方の、すぐ横を抜けたとみなす
 OPENED = 1.5     # m。壁で遅れた守る人との間隔が、これだけ開く
 BRIEF = 2.5      # 秒。シュートもパスもなくこれより短い保持は、こぼれ球や、再開前に相手へ渡すチェックボールとみなす
 GRAB = 0.5       # 秒。相手がリバウンドを取ったとみなす保持
+KEPT = 0.8       # 秒。奪ったとみなす保持
 PAUSE = 10.0     # 秒。同じチームが続けて持っても、これだけ空けば別の攻撃とみなす
 LOST = 3.0       # 秒。この間に相手が持てば、ボールを失ったとみなす
+GRIP = 0.25      # 秒。リバウンドを取ったとみなす保持。これより短いのは、弾いただけのことが多い
+LOOSE = 3.0      # 秒。外れてからこの間に持った人を、リバウンドを取った人とみなす
+GOING = 5.0      # 秒。これより短い攻撃は、再開前の受け渡しと区別できない
+SNATCH = 1.0     # 秒。失ってから相手が持つまで。これより長ければ、シュートや外に出たボールのことが多い
+RAN = 3.0        # m。取った人が、2秒でこれだけ動けば、奪って攻めに出たとみなす
 MARK = 3.0       # m。守る人が、ボールを持つ人についている距離
 
 
@@ -50,8 +56,10 @@ def screens(tracks, holds, shots=()):
     味方が、ボールを持つ人についている相手の横でほぼ止まり、ボールを持つ人がその味方を追い越した場面。
     追い越したあと守る人が付いていけたかどうかは問わない。シュートの直後は、リバウンドの競り合いと区別できないので除く。
     """
-    # 短い軌跡は、1人を二重に検出したものが多い
-    players = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"] and k["points"][-1][0] - k["points"][0][0] >= LONG}
+    # 短い軌跡や、人の陰で時々見つかるだけの軌跡は、1人を二重に検出したものが多い
+    dense = {k["id"]: len(k["points"]) / max(k["points"][-1][0] - k["points"][0][0], 1) for k in tracks if k["points"]}
+    usual = max(dense.values(), default=0)
+    players = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"] and k["points"][-1][0] - k["points"][0][0] >= LONG and dense[k["id"]] >= usual / 2}
 
     def guard(ball, t):
         """時刻tに、ボールを持つ人についている相手"""
@@ -148,6 +156,12 @@ def result(shot):
     return shot["mark"] or shot["guess"]
 
 
+def took_off(path, start):
+    """start にボールを取った人が、そのあと2秒で RAN 以上動いたか。再開前に立ったまま受け取るチェックボールと分ける。"""
+    way = [p for n in range(9) if (p := path.at(start + 0.25 * n))]
+    return sum(math.dist(p, q) for p, q in zip(way, way[1:])) >= RAN
+
+
 def attacks(tracks, possession, shots, screens):
     """1チームが続けてボールを持った区間。攻撃側のリバウンドのあとは同じ攻撃とし、得点が入れば終わる。
 
@@ -169,11 +183,14 @@ def attacks(tracks, possession, shots, screens):
             a["over"] = result(shot) == "made"
         else:
             a["held"] += end - start
-    whole = []
+    whole, paths = [], {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"]}
     for a in out:
         passed = any(m["kind"] == "pass" and team.get(m["from"]) == a["team"] and a["start"] <= m["t"] <= a["until"] for m in possession["moves"])
         last = whole[-1] if whole else None
-        if not a["shots"] and not passed and a["held"] < BRIEF:
+        first = next((h for h in possession["holds"] if h["id"] in paths and team[h["id"]] == a["team"] and h["start"] >= a["start"]), None)
+        # 打たれる前に奪って走り出していれば、すぐ取り返されても1回の攻撃
+        stolen = last and last["team"] != a["team"] and not last["shots"] and a["held"] >= KEPT and first and took_off(paths[first["id"]], first["start"])
+        if not a["shots"] and not passed and not stolen and a["held"] < BRIEF:
             if last and last["team"] != a["team"] and last["shots"] and a["held"] >= GRAB:
                 last["over"] = True  # 外したあとに相手が取ったので、次に持っても新しい攻撃
             continue
@@ -203,10 +220,51 @@ def links(moves):
     return [[a, b, n] for (a, b), n in sorted(count.items(), key=lambda c: (-c[1], c[0]))]
 
 
-def stats(tracks, possession, shots, screens):
-    """選手別とチーム別の集計。auto は、手で確かめていない推定を含む数。"""
-    blank = lambda: {"points": 0, "made": 0, "tries": 0, "unknown": 0, "auto": 0, "assists": 0, "passes": 0, "turnovers": 0,
-                     "steals": 0, "rebounds": 0, "screens": 0, "held": 0.0, "distance": 0.0}
+def losses(tracks, possession, attacks):
+    """打てずに相手へ渡った攻撃 [(失った人, 取った人, 時刻)]。
+
+    保持者が相手に移るたびに数えると、守る人がボールに触れただけの所や、再開前に立ったまま渡すチェックボールまで入る。
+    続いていた攻撃が途切れ、取った人がすぐ動き出した場面だけを数える。
+    """
+    paths, out = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"]}, []
+    for a, b in zip(attacks, attacks[1:]):
+        if a["result"] != "lost" or b["team"] == a["team"] or a["end"] - a["t"] < GOING:
+            continue
+        held = lambda x: [h for h in possession["holds"] if h["id"] in paths and paths[h["id"]].team == x["team"] and x["t"] - 0.01 <= h["start"] <= x["end"]]
+        mine, theirs = held(a), held(b)
+        if not mine or not theirs or theirs[0]["start"] - mine[-1]["end"] > SNATCH:
+            continue
+        if took_off(paths[theirs[0]["id"]], theirs[0]["start"]):
+            out.append((mine[-1]["id"], theirs[0]["id"], a["end"]))
+    return out
+
+
+def fastest(points, window=1.0, share=0.005):
+    """速さの上の方の値(m/秒)。1秒ごとの平均で、上から0.5%の所。番号の入れ替わりで一瞬だけ跳ぶことがあるので、最大値は使わない。"""
+    speeds, j = [], 0
+    for i, (t, x, y) in enumerate(points):
+        j = max(j, i)
+        while j < len(points) - 1 and points[j][0] - t < window - 0.02 and points[j + 1][0] - points[j][0] <= 0.35:
+            j += 1
+        if window - 0.02 <= points[j][0] - t <= window + 0.35:
+            speeds.append(math.dist((x, y), points[j][1:]) / (points[j][0] - t))
+    return sorted(speeds)[int(len(speeds) * (1 - share))] if len(speeds) >= 10 else 0.0
+
+
+def rebounder(shot, following, holds):
+    """外れたあと、最初に落ち着いて持った人の保持。弾いただけの人は数えない。"""
+    limit = min(shot["end"] + LOOSE, following["t"] if following else math.inf)
+    return next((h for h in holds if shot["end"] - 0.1 <= h["start"] <= limit and h["end"] - h["start"] >= GRIP - 1e-6), None)
+
+
+def stats(tracks, possession, shots, screens, attacks=()):
+    """選手別とチーム別の集計。auto は、手で確かめていない推定を含む数。割合は、成否の分からないシュートを除いて求める。
+
+    フリースローは free_ にだけ数え、シュートの本数と成功率には入れない。
+    """
+    blank = lambda: {"points": 0, "made": 0, "tries": 0, "unknown": 0, "auto": 0, "near_made": 0, "near_tries": 0, "far_made": 0, "far_tries": 0, "free_made": 0, "free_tries": 0,
+                     "assists": 0, "passes": 0, "turnovers": 0, "steals": 0, "rebounds": 0, "offensive": 0, "defensive": 0,
+                     "screens": 0, "held": 0.0, "distance": 0.0, "seconds": 0.0, "top": 0.0}
     team = {k["id"]: k["team"] for k in tracks if k["team"] >= 0}
     players = {id: blank() for id in team}
 
@@ -216,36 +274,52 @@ def stats(tracks, possession, shots, screens):
 
     for k in tracks:
         add(k["id"], "distance", k["distance"])
+        add(k["id"], "seconds", k.get("seconds", 0))
+        add(k["id"], "top", fastest(k["points"]))
     for h in possession["holds"]:
         add(h["id"], "held", h["end"] - h["start"])
     for m in possession["moves"]:
-        add(m["from"], "passes" if m["kind"] == "pass" else "turnovers")
-        if m["kind"] != "pass":
-            add(m["to"], "steals")
+        if m["kind"] == "pass":
+            add(m["from"], "passes")
+    for lost, got, _ in losses(tracks, possession, attacks):
+        add(lost, "turnovers")
+        add(got, "steals")
     for s in screens:
         add(s["by"], "screens")
-    for n, s in enumerate(shots):
+    for s, following in zip(shots, [*shots[1:], None]):
         end = result(s)
-        add(s["id"], "tries")
+        add(s["id"], "tries", int(not s.get("free")))
         add(s["id"], "auto", int(not s["mark"]))
+        zone = "free" if s.get("free") else "far" if s.get("far") else "near"
         if end is None:
             add(s["id"], "unknown")
-        elif end == "made":
-            add(s["id"], "made")
+            continue
+        add(s["id"], zone + "_tries")
+        if end == "made":
+            add(s["id"], "made", int(zone != "free"))
+            add(s["id"], zone + "_made")
             add(s["id"], "points", s["points"])
             # 2秒以内に味方から受けて決めたら、その味方のアシスト
             given = [m for m in possession["moves"] if m["kind"] == "pass" and m["to"] == s["id"] and 0 <= s["t"] - m["end"] <= 2.0]
-            if given:
+            if given and zone != "free":
                 add(given[-1]["from"], "assists")
-        elif end == "miss":
-            limit = min(s["end"] + 4.0, shots[n + 1]["t"] if n + 1 < len(shots) else math.inf)
-            got = next((h for h in possession["holds"] if s["end"] - 0.1 <= h["start"] <= limit), None)
-            if got:
-                add(got["id"], "rebounds")
+        elif (got := rebounder(s, following, possession["holds"])):
+            add(got["id"], "rebounds")
+            if s["id"] in team and got["id"] in team:
+                add(got["id"], "offensive" if team[got["id"]] == team[s["id"]] else "defensive")
     teams = [blank(), blank()]
     for id, own in players.items():
         for key, value in own.items():
-            teams[team[id]][key] += value
+            row = teams[team[id]]
+            row[key] = max(row[key], value) if key == "top" else row[key] + value
+    share = lambda n, of: round(100 * n / of, 1) if of else None
     for row in (*players.values(), *teams):
-        row["held"], row["distance"] = round(row["held"], 1), round(row["distance"], 1)
+        known = row["near_tries"] + row["far_tries"]
+        row.update(rate=share(row["made"], known), near_rate=share(row["near_made"], row["near_tries"]), far_rate=share(row["far_made"], row["far_tries"]),
+                   worth=round((row["points"] - row["free_made"]) / known, 2) if known else None,
+                   pace=round(60 * row["distance"] / row["seconds"], 1) if row["seconds"] else None,
+                   **{key: round(row[key], 1) for key in ("held", "distance", "seconds", "top")})
+    for row, other in (teams, teams[::-1]):  # 取れるはずだったリバウンドのうち、実際に取った割合
+        row["offensive_rate"] = share(row["offensive"], row["offensive"] + other["defensive"])
+        row["defensive_rate"] = share(row["defensive"], row["defensive"] + other["offensive"])
     return {"players": {str(id): row for id, row in players.items()}, "teams": teams}

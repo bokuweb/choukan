@@ -44,6 +44,14 @@ class BallTest(unittest.TestCase):
         tracks[2]["team"] = -1  # 除外した人は保持者にならない
         self.assertEqual([h["id"] for h in ball.possession(path, tracks)["holds"]], [1, 2])
 
+    def test_ball_flying_past_a_player_is_one_pass(self):
+        runs = [[1, 0, 2], [2, 2.5, 2.5], [3, 2.6, 5]]
+        ids = lambda runs, flights=(): [r[0] for r in ball.passed_by(runs, flights)]
+        self.assertEqual(ids(runs), [1, 3])
+        self.assertEqual(ids([[1, 0, 2], [2, 2.5, 2.9], [3, 3.0, 5]]), [1, 2, 3])  # 受けてから渡した
+        self.assertEqual(ids([[1, 0, 2], [2, 2.5, 2.5], [3, 3.2, 5]]), [1, 2, 3])  # 触れてから次まで間がある
+        self.assertEqual(ids(runs, [{"start": 2.5, "end": 3.0, "hoop": 0}]), [1, 2, 3])  # 受けてすぐ打った
+
     def test_shooter_is_on_the_side_that_had_the_ball(self):
         track = lambda id, team, x: {"id": id, "team": team, "points": [[t / 10, x, 5.0] for t in range(60)]}
         tracks = [track(1, 0, 4.0), track(2, 1, 5.0), track(3, 0, 9.0)]
@@ -70,6 +78,31 @@ class BallTest(unittest.TestCase):
         both = [[3.5, 5.0], [2.0, 5.0]]
         path = [[t / 10, 0, 0, .5, both if 20 <= t < 30 else [[2.0, 5.0]]] for t in range(50)]
         self.assertEqual([h["id"] for h in ball.possession(path, tracks)["holds"]], [1])
+
+    def holders(self, path, tracks, flights=()):
+        return [h["id"] for h in ball.possession(path, tracks, flights)["holds"]]
+
+    def test_referee_holding_the_ball_is_not_a_player(self):
+        tracks = [{"id": 1, "team": 0, "points": [[t / 10, 5, 5] for t in range(40)]}]
+        path = [[t / 10, 0, 0, .9, [[8, 8, .01], [5, 5, .2]]] for t in range(40)]
+        self.assertEqual(self.holders(path, tracks), [])
+
+    def test_guard_brushing_the_ball_does_not_take_it(self):
+        tracks = [{"id": i, "team": i - 1, "points": [[t / 10, 5 + i * 2, 5] for t in range(60)]} for i in (1, 2)]
+        near = lambda t: [[9, 5, .02], [7, 5, .1]] if 28 <= t <= 30 else [[7, 5, .03], [9, 5, .3]]
+        self.assertEqual(self.holders([[t / 10, 0, 0, .9, near(t)] for t in range(60)], tracks), [1])
+
+    def test_nobody_holds_a_shot_or_its_bounce(self):
+        tracks = [{"id": i, "team": i - 1, "points": [[t / 10, 5 + i * 2, 5] for t in range(60)]} for i in (1, 2)]
+        path = [[t / 10, 0, 0, .9, [[7, 5, .02]] if t < 20 else [[9, 5, .02]]] for t in range(60) if t <= 20 or t >= 40]
+        fly = lambda a, b, hoop, frm, to: {"start": a, "end": b, "hoop": hoop, "from": frm, "to": to, "path": []}
+        holds = ball.possession(path, tracks, [fly(2.0, 3.0, 0, [[7, 5]], []), fly(3.0, 3.9, None, [[9, 5]], [[9, 5]])])["holds"]
+        self.assertEqual([h["id"] for h in holds], [1, 2])
+        self.assertGreaterEqual(holds[1]["start"], 3.9)
+
+    def test_old_saves_without_distances_still_work(self):
+        tracks = [{"id": 1, "team": 0, "points": [[t / 10, 5, 5] for t in range(40)]}]
+        self.assertEqual(self.holders([[t / 10, 0, 0, .9, [[5, 5]]] for t in range(40)], tracks), [1])
 
 
 if __name__ == "__main__":
