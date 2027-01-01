@@ -17,8 +17,7 @@ import pipeline as pl
 
 SILENT = 120.0         # 秒。これだけ録画が届かなければ、撮影は終わったとみなす
 PAUSE = 2.0            # 秒。集計と集計の間隔
-RATES = ((1, .1), (3, .2), (8, .34), (1e9, .5))  # 遅れが何秒未満なら、人とボールを何秒おきに探すか
-RESOLUTION = 640       # 検出器に渡す大きさ。録画済みの映像(768)より小さくして間に合わせる
+RATES = ((3, .1), (5, .2), (9, .34), (1e9, .5))  # 遅れが何秒未満なら、人とボールを何秒おきに探すか。録画は1秒ごとに届くので、2秒ほどは必ず遅れる
 
 
 class Growing(io.BufferedIOBase):
@@ -76,7 +75,7 @@ class Growing(io.BufferedIOBase):
 
 def prepare():
     """検出器は読み込みと最初の1回に時間がかかるので、撮影の前に済ませておく。"""
-    detect = pl.RFDETRDetector("", resolution=RESOLUTION)
+    detect = pl.RFDETRDetector("")
     detect(np.zeros((720, 1280, 3), np.uint8))
     return detect
 

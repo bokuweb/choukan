@@ -2,6 +2,8 @@
 import heapq
 import itertools
 import math
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import reduce
 
 import cv2
@@ -132,12 +134,16 @@ class RFDETRDetector:
     """COCO学習済みRF-DETR。初回に重みをダウンロードする。"""
 
     def __init__(self, _path, resolution=768, threshold=0.3):
+        import torch
         from rfdetr import RFDETRNano
         # 既定の384では奥の選手が小さすぎるため上げる
-        self.model, self.threshold = RFDETRNano(resolution=resolution), threshold
+        model = RFDETRNano(resolution=resolution)
+        # GPUでは半精度にする。見つかるものはほぼ変わらず、3割ほど速い
+        half = torch.device(model.model.device).type != "cpu"
+        self.model, self.threshold = model.inference(compile=False, dtype=torch.float16 if half else torch.float32), threshold
 
     def __call__(self, frame):
-        d = self.model.predict(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), threshold=0.05)
+        d = self.model.predict(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), threshold=0.05, include_source_image=False)
         found = list(zip(d.xyxy.tolist(), d.confidence.tolist(), d.class_id.tolist()))
         people = [tuple(b) for b, s, c in found if c == 1 and s >= self.threshold]
         # ボールは弱い候補も残し、時間のつながりで選ぶ (ball.py)
@@ -249,7 +255,12 @@ def split_teams(tracks, step=0.5):
         return [0] * len(tracks)
     data = np.float32([np.median(k["c"], axis=0) if k["c"] else (0, 128, 128) for k in tracks]) * np.float32([LIGHTNESS, 1, 1])
     times = np.arange(min(k["t"][0] for k in tracks), max(k["t"][-1] for k in tracks) + step, step)
-    seen = np.array([[k["t"][0] <= t <= k["t"][-1] for t in times] for k in tracks])
+    # 見失っていた間は数えない。離れた断片をつないだ軌跡を、ずっと映っていた人として数えると、人数の比べ方が狂う
+    seen = np.zeros((len(tracks), len(times)), bool)
+    for row, k in zip(seen, tracks):
+        i = np.searchsorted(k["t"], times)
+        near = np.minimum(np.abs(times - np.asarray(k["t"])[np.maximum(i - 1, 0)]), np.abs(times - np.asarray(k["t"])[np.minimum(i, len(k["t"]) - 1)]))
+        row[:] = near <= step
     best = None
     for n in range(2, min(5, len(data)) + 1):
         cv2.setRNGSeed(0)
@@ -560,20 +571,77 @@ def frame_rate(cap):
     return fps if 1 <= fps <= 240 else 30
 
 
+def deep(cap):
+    """10ビットの映像か。iPhoneのHDRがこれに当たる"""
+    kind = int(cap.get(cv2.CAP_PROP_CODEC_PIXEL_FORMAT))
+    return kind & 0xffff == 0x3359 and kind >> 24 & 0xff == 10  # FFmpegの yuv4??p10le の印 (Y, 3, *, 10)
+
+
+class Deep:
+    """10ビットの映像を読む。使い方は cv2.VideoCapture と同じ。
+
+    OpenCVで読むと明るい所が白く飛び、ボールや背番号が見つかりにくくなる。
+    """
+
+    def __init__(self, path, cap):
+        import av
+        self.file, self.cap = av.open(path), cap
+        self.stream = self.file.streams.video[0]
+        self.stream.codec_context.thread_type = "AUTO"
+        self.frames, self.now = self.file.decode(self.stream), None
+        self.turn = 0
+        ok, sample = cap.read()
+        if ok:  # 端末を縦や逆さにして撮った映像は、OpenCVと同じ向きに直す
+            with av.open(path) as again:
+                first = next(again.decode(video=0)).to_ndarray(format="bgr24")
+            small = lambda f: cv2.resize(f, (64, 64), interpolation=cv2.INTER_AREA).astype(float)
+            turns = [n for n in range(4) if np.rot90(first, n).shape == sample.shape]
+            self.turn = min(turns, key=lambda n: np.abs(small(np.rot90(first, n)) - small(sample)).mean(), default=0)
+
+    def get(self, key):
+        return self.now.time * 1000 if key == cv2.CAP_PROP_POS_MSEC else self.cap.get(key)
+
+    def grab(self):
+        self.now = next(self.frames, None)
+        return self.now is not None
+
+    def retrieve(self):
+        frame = self.now.to_ndarray(format="bgr24")
+        return True, np.ascontiguousarray(np.rot90(frame, self.turn)) if self.turn else frame
+
+    def release(self):
+        self.file.close()
+        self.cap.release()
+
+
+def opened(path):
+    cap = cv2.VideoCapture(path)
+    return Deep(path, cap) if deep(cap) else cap
+
+
+WIDE = 1920  # px。これより大きいコマは、先になめらかに縮める。検出器は間引いて縮めるので、4Kのままではボールがつぶれる
+
+
 class Analyzer:
-    """映像を1コマずつ受け取って溜める。snapshot() はいつでも呼べ、そこまでの分を compile() に渡せる形で返す。"""
+    """映像を1コマずつ受け取って溜める。snapshot() はいつでも呼べ、そこまでの分を compile() に渡せる形で返す。
+
+    人とボールの検出と、毎コマの飛球探しは、それぞれ別のスレッドで進める。結果の順は、1つずつ行ったときと変わらない。
+    """
 
     def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None):
         self.detect, self.H, self.half, self.width, self.fps, self.on_boxes = detect, H, half, size[0], fps, on_boxes
         self.rims = hoops(H, size, half)
         self.reader = jersey.Reader()
         # 飛んでいるボールは、毎秒30コマ・幅1280px程度に抑えた映像で別に探す
+        self.less = min(1.0, WIDE / self.width)
         self.small, self.every = min(1.0, 1280 / self.width), max(round(src_fps / 30), 1)
         self.ball = max((r[2] for r in self.rims), default=0) / .225 * flight.BALL
         self.air = flight.Blobs(self.ball * self.small, src_fps / self.every) if self.ball * self.small >= 6 else None  # 小さすぎると雑音と区別できない
         self.nets = flight.Nets(self.rims, self.small)
         self.seen, self.balls = [], []
         self.i, self.t, self.next_t = 0, 0.0, 0.0
+        self.finder, self.waiting = ThreadPoolExecutor(1), None
+        self.chaser, self.chased = ThreadPoolExecutor(1), deque()
 
     def add(self, t, read):
         """read: コマの画像を返す関数。使わないコマは読まない"""
@@ -584,20 +652,43 @@ class Analyzer:
         frame = read()
         if frame is None:
             return
+        if self.less < 1:
+            frame = cv2.resize(frame, None, fx=self.less, fy=self.less, interpolation=cv2.INTER_AREA)
         if chase:
-            reduced = frame if self.small == 1 else cv2.resize(frame, None, fx=self.small, fy=self.small, interpolation=cv2.INTER_AREA)
-            self.air.add(t, reduced)
-            self.nets.add(t, reduced)
+            self.chased.append(self.chaser.submit(self._chase, t, frame))
+            if len(self.chased) > 30:  # 溜めすぎるとメモリーを使い切る
+                self.chased.popleft().result()
         if not due:
             return
         self.next_t = max(self.next_t + 1 / self.fps, t)
-        boxes, found = self.detect(frame)
-        self.balls.append((t, found))
+        self._collect()
+        self.waiting = t, frame, self.finder.submit(self.detect, frame)
+
+    def _chase(self, t, frame):
+        k = self.small / self.less
+        reduced = frame if k == 1 else cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        self.air.add(t, reduced)
+        self.nets.add(t, reduced)
+
+    def _collect(self):
+        """頼んであった検出を待ち、そのコマの記録を足す。"""
+        if self.waiting is None:
+            return
+        (t, frame, found), self.waiting = self.waiting, None
+        near, balls = found.result()
+        grow = lambda box: (*(v / self.less for v in box[:4]), *box[4:])  # 元の映像の座標に戻す
+        boxes = [grow(b) for b in near]
+        self.balls.append((t, [grow(b) for b in balls]))
         self.on_boxes(t, boxes)
-        self.seen.append((t, boxes, [shirt_color(frame, b) for b in boxes], [look(frame, b) for b in boxes],
-                          [self.reader.add(jersey.torso(frame, b)) if on_court(foot(self.H, b), self.half) else None for b in boxes]))
+        self.seen.append((t, boxes, [shirt_color(frame, b) for b in near], [look(frame, b) for b in near],
+                          [self.reader.add(jersey.torso(frame, b)) if on_court(foot(self.H, big), self.half) else None for b, big in zip(near, boxes)]))
 
     def finish(self):
+        self._collect()
+        for work in self.chased:
+            work.result()
+        self.finder.shutdown()
+        self.chaser.shutdown()
         if self.air:
             self.air.finish()
 
@@ -652,7 +743,7 @@ def derive(result, half):
 
 def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x: None, on_boxes=lambda t, boxes: None):
     detect = DETECTORS[detector](path)
-    cap = cv2.VideoCapture(path)
+    cap = opened(path)
     total, src_fps = max(cap.get(cv2.CAP_PROP_FRAME_COUNT), 1), frame_rate(cap)
     size = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280, cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
     look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes)
