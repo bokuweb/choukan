@@ -620,7 +620,44 @@ def opened(path):
     return Deep(path, cap) if deep(cap) else cap
 
 
+def closeups(H, size, half=False, up=4.0, wide=1.5, lap=0.04):
+    """ボールを大きいまま探すための、コートのまわりを横に分けた範囲 [(x1, y1, x2, y2)]。
+
+    up: コートの奥の端から上へ含める高さ(m)。wide: 1枚の横縦比の上限。lap: 継ぎ目の重なり(幅に対する比)
+    """
+    back, (w, h) = np.linalg.inv(H), size
+    grid = np.array([(x, y) for x in np.linspace(0, HALF if half else LENGTH, 29) for y in np.linspace(0, WIDTH, 16)])
+    seen = project(back, grid)
+    inside = (seen >= 0).all(1) & (seen[:, 0] <= w) & (seen[:, 1] <= h)  # 手前の角は画面の外のことがある
+    if not inside.any():
+        return []
+    seen, grid = seen[inside], grid[inside]
+    far = seen[:, 1].argmin()
+    # 奥行きの向きは縮んで見えるので、長く見える方を、その場所の1mとする
+    meter = max(math.dist(seen[far], p) for p in project(back, grid[far] + np.array([(.5, 0), (0, .5)]))) * 2
+    (x1, y1), (x2, y2) = seen.min(0), seen.max(0)
+    x1, y1, x2, y2 = max(0, x1 - meter), max(0, y1 - up * meter), min(w, x2 + meter), min(h, y2 + meter)
+    if x2 - x1 < 64 or y2 - y1 < 64:
+        return []
+    n = max(1, math.ceil((x2 - x1) / (y2 - y1) / wide))
+    step, more = (x2 - x1) / n, lap * (x2 - x1) / 2 if n > 1 else 0
+    return [tuple(round(v) for v in (max(x1, x1 + i * step - more), y1, min(x2, x1 + (i + 1) * step + more), y2)) for i in range(n)]
+
+
+def together(balls, near=0.6):
+    """全体と拡大の両方で見つかった同じボールを、信頼度の高い方だけにする。"""
+    kept = []
+    for b in sorted(balls, key=lambda b: -b[4]):
+        x, y = ball.center(b)
+        if not any(math.dist((x, y), ball.center(k)) <= near * max(k[2] - k[0], k[3] - k[1], b[2] - b[0]) for k in kept):
+            kept.append(b)
+    return kept
+
+
 WIDE = 1920  # px。これより大きいコマは、先になめらかに縮める。検出器は間引いて縮めるので、4Kのままではボールがつぶれる
+
+
+CLOSE = 1000  # px。拡大して探すときの1枚の長辺
 
 
 class Analyzer:
@@ -629,7 +666,8 @@ class Analyzer:
     人とボールの検出と、毎コマの飛球探しは、それぞれ別のスレッドで進める。結果の順は、1つずつ行ったときと変わらない。
     """
 
-    def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None):
+    def __init__(self, detect, H, half, size, src_fps, fps=10.0, on_boxes=lambda t, boxes: None, close=False):
+        self.parts = closeups(H, size, half) if close else []
         self.detect, self.H, self.half, self.width, self.fps, self.on_boxes = detect, H, half, size[0], fps, on_boxes
         self.rims = hoops(H, size, half)
         self.reader = jersey.Reader()
@@ -639,7 +677,7 @@ class Analyzer:
         self.ball = max((r[2] for r in self.rims), default=0) / .225 * flight.BALL
         self.air = flight.Blobs(self.ball * self.small, src_fps / self.every) if self.ball * self.small >= 6 else None  # 小さすぎると雑音と区別できない
         self.nets = flight.Nets(self.rims, self.small)
-        self.seen, self.balls = [], []
+        self.seen, self.balls, self.wide = [], [], []  # wide: 全体を縮めたコマだけで見つけたボール
         self.i, self.t, self.next_t = 0, 0.0, 0.0
         self.finder, self.waiting = ThreadPoolExecutor(1), None
         self.chaser, self.chased = ThreadPoolExecutor(1), deque()
@@ -653,6 +691,8 @@ class Analyzer:
         frame = read()
         if frame is None:
             return
+        # 縮めると小さなボールはつぶれるので、縮める前のコマからも切り出す
+        parts = [frame[y1:y2, x1:x2] for x1, y1, x2, y2 in self.parts] if due else []
         if self.less < 1:
             frame = cv2.resize(frame, None, fx=self.less, fy=self.less, interpolation=cv2.INTER_AREA)
         if chase:
@@ -663,7 +703,17 @@ class Analyzer:
             return
         self.next_t = max(self.next_t + 1 / self.fps, t)
         self._collect()
-        self.waiting = t, frame, self.finder.submit(self.detect, frame)
+        self.waiting = t, frame, self.finder.submit(self._find, frame, parts)
+
+    def _find(self, frame, parts):
+        near, balls = self.detect(frame)
+        wide = list(balls)
+        for part, (x, y, *_) in zip(parts, self.parts):
+            k = min(1.0, CLOSE / max(part.shape[:2]))
+            small = np.ascontiguousarray(part) if k == 1 else cv2.resize(part, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            # ボールだけを使う。人は切れ目で分かれたり、二重に見つかったりする
+            balls += [(*((v / k + o) * self.less for v, o in zip(b[:4], (x, y, x, y))), b[4]) for b in self.detect(small)[1]]
+        return near, together(balls) if parts else balls, wide
 
     def _chase(self, t, frame):
         k = self.small / self.less
@@ -676,10 +726,11 @@ class Analyzer:
         if self.waiting is None:
             return
         (t, frame, found), self.waiting = self.waiting, None
-        near, balls = found.result()
+        near, balls, wide = found.result()
         grow = lambda box: (*(v / self.less for v in box[:4]), *box[4:])  # 元の映像の座標に戻す
         boxes = [grow(b) for b in near]
         self.balls.append((t, [grow(b) for b in balls]))
+        self.wide.append((t, [grow(b) for b in wide]))
         self.on_boxes(t, boxes)
         self.seen.append((t, boxes, [shirt_color(frame, b) for b in near], [look(frame, b) for b in near],
                           [self.reader.add(jersey.torso(frame, b)) if on_court(foot(self.H, big), self.half) else None for b, big in zip(near, boxes)]))
@@ -696,13 +747,13 @@ class Analyzer:
     def snapshot(self):
         # 撮影中は、別のスレッドが add() で書き足している。先に数えた分だけを使う
         n = len(self.seen)
-        seen, balls, blobs = self.seen[:n], self.balls[:n], self.air.found[:] if self.air else None
+        seen, balls, wide, blobs = self.seen[:n], self.balls[:n], self.wide[:n] if self.parts else None, self.air.found[:] if self.air else None
         read = self.reader.read()
         seen = [(*rest, [None if n is None else read[n] for n in numbers]) for *rest, numbers in seen]
-        return seen, balls, blobs, self.nets.copy(), self.H, self.half, self.rims, self.ball, self.small, self.width, self.t
+        return seen, balls, wide, blobs, self.nets.copy(), self.H, self.half, self.rims, self.ball, self.small, self.width, self.t
 
 
-def compile(seen, balls, blobs, nets, H, half, rims, ball_size, small, width, duration):
+def compile(seen, balls, wide, blobs, nets, H, half, rims, ball_size, small, width, duration):
     """溜めたものから、軌跡・飛球・ボールの位置を求める。"""
     people = [boxes for _, boxes, *_ in seen]
     feet = [[foot(H, b) for b in boxes] for boxes in people]
@@ -711,7 +762,9 @@ def compile(seen, balls, blobs, nets, H, half, rims, ball_size, small, width, du
         blobs = [(t, x / small, y / small) for t, x, y in blobs]
         flying = flight.flights(blobs, [t for t, *_ in seen], people, feet, rims, ball_size, nets)
     return {"duration": duration, "tracks": build_tracks(seen, H, half), "hoops": rims, "flights": flying,
-            "ball": ball.locate(balls, people, feet, width, flying)}
+            "ball": ball.locate(balls, people, feet, width, flying),
+            # 打った人の決め方は、全体のコマだけの軌跡に合わせてある。拡大した方では守る人との重なりまで拾って外れやすい
+            **({"wide": ball.locate(wide, people, feet, width, flying)} if wide else {})}
 
 
 def keep_teams(tracks, before, near=0.7):
@@ -734,7 +787,7 @@ def derive(result, half):
     marks = result.get("marks", {})
     # 人が「シュートではない」とした飛球は、パスとして扱う
     flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
-    found = ball.possession(result.get("ball", []), result["tracks"], flights)
+    found = ball.possession(result.get("ball", []), result["tracks"], flights, result.get("wide"))
     shooters = found.pop("shooters")
     shots = flight.shots(flights, result["tracks"], marks, HOOPS, shooters, half)
     hidden = result.get("hidden", {})  # 人が「違う」とした候補の時刻
@@ -750,7 +803,7 @@ def analyze(path, H, detector="rfdetr", half=False, fps=10.0, progress=lambda x:
     cap = opened(path)
     total, src_fps = max(cap.get(cv2.CAP_PROP_FRAME_COUNT), 1), frame_rate(cap)
     size = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280, cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720
-    look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes)
+    look = Analyzer(detect, H, half, size, src_fps, fps, on_boxes, close=detector == "rfdetr")
     while cap.grab():
         t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000  # 可変フレームレート対応
         if look.i and t <= 0:

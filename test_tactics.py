@@ -34,6 +34,10 @@ class ScreenTest(unittest.TestCase):
         self.assertEqual(self.find(track(2, 1, lambda t: (6.2, 6.1)), rival), [])          # 相手チーム
         self.assertEqual(self.find(track(2, 0, lambda t: (6.2, 6.1)), rival, holds=[]), [])  # 誰も持っていない
 
+    def test_flickering_duplicate_is_not_a_screener(self):
+        mate = track(2, 0, lambda t: (6.2, 6.1))
+        self.assertEqual(self.find({**mate, "points": mate["points"][::4]}, track(3, 1, chase)), [])
+
     def test_rebound_scramble_is_not_a_screen(self):
         players = [track(1, 0, dribble), track(2, 0, lambda t: (6.2, 6.1)), track(3, 1, chase)]
         self.assertEqual(tactics.screens(players, HOLD, [{"t": 0.5, "end": 1.0}]), [])

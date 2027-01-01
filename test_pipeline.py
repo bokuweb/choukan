@@ -141,5 +141,42 @@ class StitchTest(unittest.TestCase):
         self.assertEqual(pl.build_tracks([(0.0, [], [], []), (0.1, [], [], [])], np.eye(3)), [])
 
 
+
+class CloseupTest(unittest.TestCase):
+    H, _ = pl.fit_homography([(2699, 1172), (876, 1238), (3750, 1727), (108, 1970)], [(0, 0), (0, 15), (11, 0), (11, 15)])
+
+    def test_parts_cover_the_court_with_overlap(self):
+        a, b = pl.closeups(self.H, (3840, 2160), True)
+        self.assertLessEqual((a[0], b[2] >= 3750), (108, True))
+        self.assertGreater(a[2] - b[0], 60)            # 継ぎ目のボールが切れない
+        self.assertLess(a[1], 1172 - 300)              # 奥の選手が頭の上に持ったボールも入る
+        self.assertTrue(all(0 <= p[0] < p[2] <= 3840 and 0 <= p[1] < p[3] <= 2160 for p in (a, b)))
+
+    def test_court_outside_the_picture(self):
+        H, _ = pl.fit_homography([(9000, 9000), (9100, 9000), (9100, 9100), (9000, 9100)], [(0, 0), (28, 0), (28, 15), (0, 15)])
+        self.assertEqual(pl.closeups(H, (1280, 720)), [])
+
+    def test_same_ball_is_kept_once(self):
+        found = pl.together([(100, 100, 120, 120, .2), (103, 101, 124, 121, .8), (300, 100, 320, 120, .1)])
+        self.assertEqual([b[4] for b in found], [.8, .1])
+
+    def test_closeup_boxes_return_to_the_shared_scale(self):
+        # 4Kの映像の (3000, 1500) にある40pxのボール。全体を縮めると見えず、拡大した方だけで見つかる
+        image = np.zeros((2160, 3840, 3), np.uint8)
+        image[1480:1520, 2980:3020] = 255
+
+        def detect(frame):
+            if frame.shape[1] == 1920:
+                return [], []
+            y, x = np.nonzero(frame[:, :, 0] > 128)
+            return [(0, 0, 9, 9)], [(x.min(), y.min(), x.max() + 1, y.max() + 1, .9)] if len(x) else []
+        look = pl.Analyzer(detect, self.H, True, (3840, 2160), 30, close=True)
+        look.add(0.0, lambda: image)
+        look.finish()
+        (t, (found,)), = look.balls
+        self.assertTrue(np.allclose(found[:4], (2980, 1480, 3020, 1520), atol=4), found)
+        self.assertEqual(look.seen[0][1], [])  # 人は全体の方だけを使う
+
+
 if __name__ == "__main__":
     unittest.main()

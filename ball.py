@@ -10,6 +10,7 @@ from collections import Counter
 SPEED = 0.8       # 1秒に動ける距離(画面幅に対する比)
 MAX_GAP = 1.0     # 秒。これより長く見えなければ軌道を切る
 BASE = 0.04       # この信頼度未満の候補は、つなぐほど損になる
+NEARBY = 0.6      # ここまでの人は、持っていた可能性があるとして残す(単位は下と同じ)
 REACH = 0.25      # 保持とみなす距離(その人の身長に対する比)
 
 
@@ -87,8 +88,8 @@ def find_path(frames, width, top=8, base=BASE, far=3.0, slow=0.05, restart=0.3, 
     return path[::-1]
 
 
-def within_reach(x, y, boxes, limit=REACH):
-    """ボールに手が届く人の番号を、近い順に返す。"""
+def distances(x, y, boxes, limit):
+    """ボールに近い人の [(離れ具合(その人の身長に対する比), 番号)] を近い順に返す。"""
     found = []
     for n, (x1, y1, x2, y2) in enumerate(boxes):
         h = max(y2 - y1, 1)
@@ -96,11 +97,16 @@ def within_reach(x, y, boxes, limit=REACH):
         if d <= limit:
             # 箱が重なるときは、体の中心に近い人を優先する
             found.append((d + 0.1 * abs(x - (x1 + x2) / 2) / h, n))
-    return [n for _, n in sorted(found)]
+    return sorted(found)
+
+
+def within_reach(x, y, boxes, limit=REACH):
+    """ボールに手が届く人の番号を、近い順に返す。"""
+    return [n for _, n in distances(x, y, boxes, limit)]
 
 
 def locate(frames, people, feet, width, flights=()):
-    """結果に保存する形 [時刻, x, y, 信頼度, 手が届く人の足元(m)を近い順に]"""
+    """結果に保存する形 [時刻, x, y, 信頼度, 近くの人の [足元(m), 離れ具合] を近い順に]"""
     at = {t: (boxes, f) for (t, _), boxes, f in zip(frames, people, feet)}
     out, clean = [], []
     for t, balls in discount_shoes(drop_static(frames, width), people):
@@ -111,7 +117,7 @@ def locate(frames, people, feet, width, flights=()):
         clean.append((t, balls))
     for t, x, y, conf in find_path(clean, width):
         boxes, f = at[t]
-        reach = [[round(float(v), 3) for v in f[n]] for n in within_reach(x, y, boxes)[:3]]
+        reach = [[round(float(v), 3) for v in (*f[n], d)] for d, n in distances(x, y, boxes, NEARBY)[:4]]
         out.append([round(float(t), 3), round(float(x), 1), round(float(y), 1), round(float(conf), 2), reach])
     return out
 
@@ -148,10 +154,10 @@ def below(x, y, tracks, t, far=3.0, side=0.8):
     return []
 
 
-def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5):
-    """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。"""
+def shooters_of(ball, tracks, flights, min_hold=0.3, bridge=1.5):
+    """シュートを打った人 {放した時刻: 番号}。その時点までに持っていた人を手がかりにする。"""
     players = [k for k in tracks if k["team"] >= 0]
-    seen = [(t, reach, False) for t, _, _, _, reach in ball if not any(f["start"] < t < f["end"] for f in flights)]
+    seen = [(t, [s[:2] for s in reach if len(s) < 3 or s[2] <= REACH], False) for t, _, _, _, reach in ball if not any(f["start"] < t < f["end"] for f in flights)]
     seen += [(f[a], f[b], "shot" if a == "start" and f["hoop"] is not None else a) for f in flights for a, b in (("start", "from"), ("end", "to")) if a == "start" or f["hoop"] is None]
     team, runs, shooters = {k["id"]: k["team"] for k in players}, [], {}
 
@@ -195,20 +201,119 @@ def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5)
             runs[-1][3] |= sure
         else:
             runs.append([id, t, t, sure])
-    whole = []
-    for r in runs:  # 一瞬だけ隣の人と取り違えて細切れになった保持は、短すぎるとして捨てる前につなぐ
-        if len(whole) >= 2 and whole[-2][0] == r[0] and whole[-1][2] - whole[-1][1] < 0.15 and not whole[-1][3] and r[1] - whole[-2][2] <= 0.5:
-            whole.pop()
-            whole[-1][2:] = r[2], whole[-1][3] or r[3]
+    return shooters
+
+
+# 保持者を決めるときの損の重さ。見え方が食い違うほど、また持ち主が変わるほど大きい
+FAR, AWAY, FREE = 2.0, 4.0, 0.7      # 1秒あたり: 近くにいない人が持つ / 離れ具合に対する比 / 手元にあるのに誰も持っていない
+TAKE, MATE, STEAL, TURN = 0.15, 0.3, 0.5, 0.35  # 1回ごと: 拾う / 味方へ / 相手へ / 誰も持たない間に相手へ
+LET_GO, CATCH, SHOOT, FLYING = 0.3, 0.4, 1.0, 5.0  # 飛び始めに近くにいない / 受けた所にいない / 打った人と違う / シュートの直後
+WEAK, CLEAR = 0.3, 0.2  # ボールの信頼度が CLEAR より低いコマは、重さを WEAK まで減らす
+LOOSE = 4.0       # 秒。シュートのあと、どちらの側が取っても同じ重さとする長さ
+
+
+def _nearby(reach, players, t):
+    """{番号: 離れ具合}。選手でない人(審判など)は None にまとめる。古い保存データには離れ具合がない。"""
+    there, out = [(p, k["id"]) for k in players if (p := position(k, t))], {}
+    for n, (x, y, *d) in enumerate(reach):
+        d = d[0] if d else 0.05 * n
+        gap, id = min(((math.dist(p, (x, y)), id) for p, id in there), default=(9, None))
+        id = id if gap <= 1.0 else None
+        out[id] = min(d, out.get(id, 9))
+    return out
+
+
+def _carriers(ball, players, flights, shooters, bridge, min_hold):
+    """持っていた区間 [[番号, 開始, 終了]]。
+
+    1コマごとに近い人を選ぶと、守る人や審判と重なるたびに移ってしまう。「誰かが持つ」「誰も持たない」を
+    状態として、試合全体で食い違いが最も少ない並びを求める(ビタビ法)。
+    """
+    if not players:
+        return []
+    SEEN, END, START, GONE, RIM = 0, 1, 2, 3, 4
+    # (時刻, 種類, 近くの人, ボールの信頼度かシュートかどうか)
+    events = [(t, SEEN, _nearby(reach, players, t), conf) for t, _, _, conf, reach in ball if not any(f["start"] < t < f["end"] for f in flights)]
+    rims = [f["end"] for f in flights if f["hoop"] is not None]
+    for f in flights:
+        a, b, shot = f["start"], f["end"], f["hoop"] is not None
+        # リングで跳ねて飛び始めたボールは、近くの人が投げたものではない
+        thrown = shot or not any(0 <= a - t <= 0.15 for t in rims)
+        events += [(a, START, _nearby(f["from"], players, a) if thrown else {}, shot), (a, GONE, {}, shot)]
+        events.append((b, RIM, {}, True) if shot else (b, END, _nearby(f["to"], players, b), False))
+    events.sort(key=lambda e: (e[0], {END: 0, RIM: 0, SEEN: 1}.get(e[1], e[1])))
+
+    team = {k["id"]: k["team"] for k in players}
+    nobody = {0: "nobody 0", 1: "nobody 1"}  # 誰も持っていない。最後に持っていた側を覚えておく
+    cost = {s: 0.0 for s in (*team, *nobody.values())}
+    came, last, shot_at = [], None, -math.inf
+    for t, kind, near, info in events:
+        dt, last = min(t - last, 0.2) if last is not None else 0.1, t
+        loose = t - shot_at <= LOOSE
+        best = [min(((cost[i], i) for i in team if team[i] == s), default=(math.inf, None), key=lambda c: c[0]) for s in (0, 1)]
+        new, back = {}, {}
+        for side, s in nobody.items():
+            new[s], back[s] = min((cost[s], s), best[side], key=lambda c: c[0])
+        for id, side in team.items():
+            new[id], back[id] = min(
+                (cost[id], id),
+                (cost[nobody[side]] + TAKE, nobody[side]), (cost[nobody[1 - side]] + (TAKE if loose else TURN), nobody[1 - side]),
+                (best[side][0] + MATE, best[side][1]), (best[1 - side][0] + (MATE if loose else STEAL), best[1 - side][1]), key=lambda c: c[0])
+        mine = {id: d for id, d in near.items() if id is not None}
+        if kind == SEEN:
+            least = min(mine.values(), default=9)
+            held = least <= REACH and least <= near.get(None, 9) + 0.05
+            for s in new:
+                new[s] += dt * max(WEAK, min(info / CLEAR, 1)) * (min(AWAY * mine[s], FAR) if s in mine else FAR if s in team else FREE if held else 0)
+        elif kind == START and info:
+            shot_at, by = t, shooters.get(t)
+            for s in new:
+                new[s] += SHOOT if by is not None and s != by else 0
+        elif kind == START and mine:
+            for s in new:
+                new[s] += 0 if s in mine else LET_GO if s in team else LET_GO / 2
+        elif kind == END and mine:
+            first = min(mine, key=mine.get)
+            for s in new:
+                new[s] += 0 if s == first else CATCH / 2 if s in mine else CATCH
+        elif kind == GONE:
+            for id in team:
+                new[id] += FLYING
+        low = min(new.values())
+        cost = {s: c - low for s, c in new.items()}
+        came.append(back)
+
+    s, path = min(cost, key=cost.get), []
+    for back in reversed(came):
+        path.append(s)
+        s = back[s]
+    runs, cut = [], True
+    for (t, kind, near, info), s in zip(events, reversed(path)):
+        cut |= kind == GONE and info
+        if s not in team or near.get(s, 9) > (REACH if kind == SEEN else NEARBY):
+            continue
+        if runs and runs[-1][0] == s and t - runs[-1][2] <= bridge and not cut:
+            runs[-1][2] = t
         else:
-            whole.append(r)
-    runs = [r for r in whole if r[2] - r[1] >= min_hold or r[3]]  # 横を通過しただけの人を除く
-    # 一瞬だけ相手に渡ってすぐ戻るのは、奪い合いより守る人との重なりであることが多い
-    runs = [r for i, r in enumerate(runs) if not (0 < i < len(runs) - 1 and r[2] - r[1] < 1.0
-            and team[runs[i - 1][0]] == team[runs[i + 1][0]] != team[r[0]])]
+            runs.append([s, t, t])
+        cut = False
+    # 横を通過しただけの人を除く。短くても、飛び始めや受けた所なら残す
+    edges = [f[k] for f in flights for k in ("start", "end")]
+    return [r for r in runs if r[2] - r[1] >= min_hold or any(r[1] - 0.15 <= e <= r[2] + 0.15 for e in edges)]
+
+
+def possession(ball, tracks, flights=(), wide=None, min_hold=0.3, bridge=1.5, max_pass=2.5):
+    """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。
+
+    wide: 打った人を決めるのに使うボールの軌跡。なければ ball と同じ
+    """
+    players = [k for k in tracks if k["team"] >= 0]
+    team = {k["id"]: k["team"] for k in players}
+    shooters = shooters_of(wide or ball, tracks, flights, min_hold, bridge)
+    runs = _carriers(ball, players, flights, shooters, bridge, min_hold)
     holds = []
-    for id, a, b, _ in runs:
-        if holds and holds[-1]["id"] == id and a - holds[-1]["end"] <= bridge:
+    for id, a, b in runs:
+        if holds and holds[-1]["id"] == id and a - holds[-1]["end"] <= bridge and not any(f["hoop"] is not None and holds[-1]["end"] <= f["start"] <= a for f in flights):
             holds[-1]["end"] = b
         else:
             holds.append({"id": id, "start": a, "end": b})

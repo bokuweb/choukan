@@ -50,8 +50,10 @@ def screens(tracks, holds, shots=()):
     味方が、ボールを持つ人についている相手の横でほぼ止まり、ボールを持つ人がその味方を追い越した場面。
     追い越したあと守る人が付いていけたかどうかは問わない。シュートの直後は、リバウンドの競り合いと区別できないので除く。
     """
-    # 短い軌跡は、1人を二重に検出したものが多い
-    players = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"] and k["points"][-1][0] - k["points"][0][0] >= LONG}
+    # 短い軌跡や、人の陰で時々見つかるだけの軌跡は、1人を二重に検出したものが多い
+    dense = {k["id"]: len(k["points"]) / max(k["points"][-1][0] - k["points"][0][0], 1) for k in tracks if k["points"]}
+    usual = max(dense.values(), default=0)
+    players = {k["id"]: Path(k) for k in tracks if k["team"] >= 0 and k["points"] and k["points"][-1][0] - k["points"][0][0] >= LONG and dense[k["id"]] >= usual / 2}
 
     def guard(ball, t):
         """時刻tに、ボールを持つ人についている相手"""
