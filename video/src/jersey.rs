@@ -1,17 +1,16 @@
 //! 背番号の読み取り。合成画像だけで学習した小さなモデルを使う。
-use std::path::Path;
-
 use anyhow::{Context, Result, ensure};
-use candle_core::{D, DType, Device, Tensor, pickle::PthTensors};
+use candle_core::{D, DType, Device, Tensor};
 use candle_nn::ops::softmax_last_dim;
 
 use crate::picture::Picture;
 
-const SIZE: usize = 80; // 入力画像の一辺(px)
+pub const SIZE: usize = 80; // 入力画像の一辺(px)
 pub const NONE: usize = 100; // 読めない。0〜99は番号そのもの
 pub const SURE: f32 = 0.7; // 番号を読めたとみなす確率
 const WORN: f64 = 0.15; // 読めた画像がこの割合より少なければ、番号のない映像とみなす
 const SINGLE: f32 = 3.0; // 学習には2桁の番号が約3倍多いので、その分だけ1桁を重くする
+pub const STRIDES: [usize; 8] = [1, 2, 1, 2, 1, 2, 1, 2]; // 畳み込みの歩幅
 const BATCH: usize = 256;
 const MOST: usize = 2048; // 正規化を合わせるのに使う枚数の上限
 
@@ -29,7 +28,7 @@ fn torso(image: &[u8], width: usize, height: usize, [x1, y1, x2, y2]: [f64; 4]) 
 }
 
 /// 縦横比を保って正方形に収める。
-fn fit(crop: &Picture) -> Picture {
+pub fn fit(crop: &Picture) -> Picture {
     let k = SIZE as f64 / crop.w.max(crop.h) as f64;
     let side = |n: usize| ((n as f64 * k).round_ties_even() as usize).max(1);
     let (w, h) = (side(crop.w), side(crop.h));
@@ -68,6 +67,17 @@ impl Layer {
     }
 }
 
+/// モデルの出力(桁数(なし・1・2)、十の位、一の位)を、画像ごとの [0〜99の確率, 読めない確率] にする。
+pub fn chances(out: &Tensor) -> Result<Vec<Vec<f32>>> {
+    let part = |from, len| -> Result<Vec<Vec<f32>>> { Ok(softmax_last_dim(&out.narrow(1, from, len)?.contiguous()?)?.to_vec2()?) };
+    let (count, tens, units) = (part(0, 3)?, part(3, 10)?, part(13, 10)?);
+    Ok(count.iter().zip(&tens).zip(&units).map(|((count, tens), units)| {
+        // 1桁は、十の位が0の所に入れる。00〜09は使わない
+        let two = (0..NONE).map(|n| if n < 10 { count[1] * units[n] } else { count[2] * tens[n / 10] * units[n % 10] });
+        two.chain([count[0]]).collect()
+    }).collect())
+}
+
 struct Network {
     layers: Vec<Layer>,
     dense: [(Tensor, Tensor); 2],
@@ -75,13 +85,13 @@ struct Network {
 }
 
 impl Network {
-    fn load(path: &Path, device: &Device) -> Result<Self> {
-        let file = PthTensors::new(path, None).with_context(|| format!("{} を読めません", path.display()))?;
+    fn load(weights: &[u8], device: &Device) -> Result<Self> {
+        let file = candle_core::safetensors::load_buffer(weights, device).context("背番号の重みを読めません")?;
         let get = |name: String| -> Result<Tensor> {
-            let found = file.get(&name)?.with_context(|| format!("重みに {name} がありません"))?;
-            Ok(found.to_dtype(DType::F32)?.to_device(device)?)
+            let found = file.get(&name).with_context(|| format!("重みに {name} がありません"))?;
+            Ok(found.to_dtype(DType::F32)?)
         };
-        let layers = [1, 2, 1, 2, 1, 2, 1, 2].into_iter().enumerate().map(|(n, stride)| {
+        let layers = STRIDES.into_iter().enumerate().map(|(n, stride)| {
             let (conv, norm) = (3 * n, 3 * n + 1);
             Ok(Layer {
                 kernel: get(format!("{conv}.weight"))?,
@@ -112,16 +122,13 @@ impl Network {
         }
         let [(a, b), (c, d)] = &self.dense;
         let x = x.flatten_from(1)?.matmul(a)?.broadcast_add(b)?.relu()?.matmul(c)?.broadcast_add(d)?;
-        // 桁数(なし・1・2) + 十の位 + 一の位
-        let part = |from, len| -> Result<Vec<Vec<f32>>> { Ok(softmax_last_dim(&x.narrow(1, from, len)?.contiguous()?)?.to_vec2()?) };
-        let (count, tens, units) = (part(0, 3)?, part(3, 10)?, part(13, 10)?);
-        Ok(count.iter().zip(&tens).zip(&units).map(|((count, tens), units)| {
-            // 1桁は、十の位が0の所に入れる。00〜09は使わない
-            let mut out: Vec<f32> = (0..NONE).map(|n| if n < 10 { SINGLE * count[1] * units[n] } else { count[2] * tens[n / 10] * units[n % 10] }).collect();
-            out.push(count[0]);
-            let sum: f32 = out.iter().sum();
-            out.iter().map(|v| v / sum).collect()
-        }).collect())
+        let mut out = chances(&x)?;
+        for row in &mut out {
+            row[..10].iter_mut().for_each(|v| *v *= SINGLE);
+            let sum: f32 = row.iter().sum();
+            row.iter_mut().for_each(|v| *v /= sum);
+        }
+        Ok(out)
     }
 
     /// 正規化に使う平均と分散を、この映像のものに置き換える。
@@ -203,14 +210,15 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(weights: impl AsRef<Path>, device: &Device) -> Result<Self> {
-        Ok(Self { net: Network::load(weights.as_ref(), device)?, kept: vec![], done: vec![], next: BATCH })
+    /// weights は jersey.safetensors の中身
+    pub fn new(weights: &[u8], device: &Device) -> Result<Self> {
+        Ok(Self { net: Network::load(weights, device)?, kept: vec![], done: vec![], next: BATCH })
     }
 
     /// あとで読む人の箱を預け、その番号を返す。長い映像でもメモリーを使いすぎないよう圧縮しておく。
     pub fn add(&mut self, image: &[u8], width: usize, height: usize, person: [f64; 4]) -> Result<usize> {
         ensure!(image.len() == width * height * 3, "画像の大きさが合いません");
-        self.kept.push(torso(image, width, height, person).jpeg()?);
+        self.kept.push(torso(image, width, height, person).jpeg(95)?);
         Ok(self.kept.len() - 1)
     }
 
@@ -237,7 +245,7 @@ impl Reader {
 mod tests {
     use super::*;
 
-    const WEIGHTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../jersey.pt");
+    const WEIGHTS: &[u8] = include_bytes!("../../jersey.safetensors");
 
     #[test]
     fn order_is_the_same_as_numpy() {

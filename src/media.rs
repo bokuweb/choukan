@@ -1,6 +1,4 @@
 //! 映像の読み書きとモデルを、解析とサーバーにつなぐ。
-use std::io::Write;
-
 use anyhow::Result;
 use candle_core::Device;
 use choukan_video::{self as real, jersey::Reader};
@@ -14,7 +12,7 @@ use crate::video::{Media, Video};
 use crate::weights::DETR;
 
 /// 背番号を読むモデル。合成したビブスの画像だけで学習した
-const JERSEY: &[u8] = include_bytes!("../jersey.pt");
+const JERSEY: &[u8] = include_bytes!("../jersey.safetensors");
 
 pub const MEDIA: Media = Media {
     open: |path| Ok(Box::new(real::Video::open(path)?)),
@@ -60,7 +58,5 @@ pub fn detect() -> Result<Box<dyn Detect>> {
 }
 
 pub fn numbers() -> Result<Box<dyn Numbers>> {
-    let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(JERSEY)?;
-    Ok(Box::new(Reader::new(file.path(), &device()?)?))
+    Ok(Box::new(Reader::new(JERSEY, &device()?)?))
 }

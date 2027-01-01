@@ -65,9 +65,9 @@ impl Picture {
         out
     }
 
-    pub fn jpeg(&self) -> Result<Vec<u8>> {
+    pub fn jpeg(&self, quality: u8) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 95);
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, quality);
         encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
         encoder.encode(&self.data, self.w as u16, self.h as u16, jpeg_encoder::ColorType::Bgr)?;
         Ok(out)
