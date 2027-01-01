@@ -355,3 +355,18 @@ def shots(flights, tracks, marks, spots, shooters, half=False):
         out.append({"t": f["start"], "end": f["end"], "id": id, "x": round(x, 2), "y": round(y, 2), "distance": round(d, 1),
                     "points": 1 if free else (3 if deep else 2) - half, "free": free, "far": deep, "close": abs(edge) <= .5 and not free, "mark": mark, "guess": f.get("guess")})
     return out
+
+
+def retype(shots, attacks, types, team, half):
+    """人が攻撃の種類を直したとき、最後のシュートをフリースローにする、またはフリースローでなくす。変えたら True。team: {選手の番号: チーム}"""
+    changed = False
+    for a in attacks:
+        said = next((f["type"] for f in reversed(types) if a["t"] <= f["t"] <= a["end"]), None)
+        own = [s for s in shots if a["t"] - .01 <= s["t"] <= a["end"] + .01 and team.get(s["id"], a["team"]) == a["team"]]
+        if said is None or not own or own[-1]["free"] == (said == "フリースロー"):
+            continue
+        s, changed = own[-1], True
+        s["free"] = said == "フリースロー"
+        s["far"], s["close"] = s["far"] and not s["free"], False
+        s["points"] = 1 if s["free"] else (3 if s["far"] else 2) - half
+    return changed

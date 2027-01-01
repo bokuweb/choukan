@@ -823,6 +823,8 @@ def derive(result, half):
     hidden = result.get("hidden", {})  # 人が「違う」とした候補の時刻
     screens = [s for s in tactics.screens(result["tracks"], found["holds"], shots) if not any(abs(s["t"] - t) <= .5 for t in hidden.get("screen", []))]
     attacks = tactics.attacks(result["tracks"], found, shots, screens)
+    if flight.retype(shots, attacks, result.get("types", []), {k["id"]: k["team"] for k in result["tracks"]}, half):  # 点が変わるので数え直す
+        attacks = tactics.attacks(result["tracks"], found, shots, screens)
     more = scout.study(result["tracks"], found, shots, screens, attacks, result.get("plays", []), hidden.get("lapse", []), HOOPS, half, result.get("types", []))
     return {"possession": found, "shots": shots, "screens": screens, "attacks": attacks, **more,
             "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens, attacks)}
