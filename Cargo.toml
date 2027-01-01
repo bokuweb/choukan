@@ -1,0 +1,45 @@
+[package]
+name = "choukan"
+version = "0.2.0"
+edition = "2024"
+description = "固定カメラのバスケ映像をコート平面に変換し、動きとスタッツを出すローカルアプリ"
+license = "MIT"
+publish = false
+
+[workspace]
+members = ["video"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls-no-provider"] }
+candle-core = "0.11"
+candle-nn = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+choukan-video = { path = "video" }
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+md-5 = "0.11"
+rayon = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+sha1 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["fs"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11", features = ["metal"] }
+candle-metal-kernels = "0.11"
+candle-nn = { version = "0.11", features = ["metal"] }
+objc2-metal = "0.3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

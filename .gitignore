@@ -6,3 +6,4 @@ data/
 .DS_Store
 recordings/
 *.pem
+target/

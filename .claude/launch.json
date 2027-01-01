@@ -1,1 +1,1 @@
-{"version":"0.0.1","configurations":[{"name":"choukan","runtimeExecutable":"uv","runtimeArgs":["run","app.py","samples/trackid3x3/S3T4.mp4"],"port":8765}]}
+{"version":"0.0.1","configurations":[{"name":"choukan","runtimeExecutable":"cargo","runtimeArgs":["run","--release","--","samples/trackid3x3/S3T4.mp4"],"port":8765}]}
