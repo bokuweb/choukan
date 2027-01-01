@@ -44,6 +44,14 @@ class BallTest(unittest.TestCase):
         tracks[2]["team"] = -1  # 除外した人は保持者にならない
         self.assertEqual([h["id"] for h in ball.possession(path, tracks)["holds"]], [1, 2])
 
+    def test_ball_flying_past_a_player_is_one_pass(self):
+        runs = [[1, 0, 2], [2, 2.5, 2.5], [3, 2.6, 5]]
+        ids = lambda runs, flights=(): [r[0] for r in ball.passed_by(runs, flights)]
+        self.assertEqual(ids(runs), [1, 3])
+        self.assertEqual(ids([[1, 0, 2], [2, 2.5, 2.9], [3, 3.0, 5]]), [1, 2, 3])  # 受けてから渡した
+        self.assertEqual(ids([[1, 0, 2], [2, 2.5, 2.5], [3, 3.2, 5]]), [1, 2, 3])  # 触れてから次まで間がある
+        self.assertEqual(ids(runs, [{"start": 2.5, "end": 3.0, "hoop": 0}]), [1, 2, 3])  # 受けてすぐ打った
+
     def test_shooter_is_on_the_side_that_had_the_ball(self):
         track = lambda id, team, x: {"id": id, "team": team, "points": [[t / 10, x, 5.0] for t in range(60)]}
         tracks = [track(1, 0, 4.0), track(2, 1, 5.0), track(3, 0, 9.0)]

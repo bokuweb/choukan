@@ -191,6 +191,13 @@ class AdoptTest(unittest.TestCase):
         both[1]["points"] = [p for p in both[1]["points"] if not 10 <= p[0] < 15]
         self.assertEqual(len(pl.adopt(both)), 3)  # どちらの人か決められない
 
+    def test_fragment_joins_from_afar_when_only_one_player_is_missing(self):
+        k = lambda id, name, spans, x: {"id": id, "team": 0, "name": name, "distance": 0, "seconds": 0, "points": [[n / 10, x, 5.0] for a, b in spans for n in range(a, b)]}
+        tracks = lambda end: [k(1, "#1", [(0, 100), (200, 300)], 2.0), k(2, "#2", [(0, 300)], 2.5), k(3, "#3", [(0, 300)], 4.0), k(4, "", [(105, end)], 12.0)]
+        self.assertEqual([t["id"] for t in pl.adopt(tracks(195))], [1, 2, 3])
+        self.assertEqual(len(pl.adopt(tracks(120))), 4)  # 短すぎて決められない
+        self.assertEqual(len(pl.adopt([t for t in tracks(195) if t["id"] != 3])), 3)  # ほかの味方が足りない
+
 
 if __name__ == "__main__":
     unittest.main()

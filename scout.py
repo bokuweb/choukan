@@ -178,14 +178,14 @@ def spots(shots, paths, hoops, half):
     """場所ごと、フリーかどうかごとの成績。shots には zone と gap(相手までの距離)を書き足す。"""
     for s in shots:
         hoop = hoops[0] if half or s["x"] < 14 else hoops[1]
-        s["zone"] = zone(s["x"], s["y"], hoop, s["points"], half)
+        s["zone"] = "フリースロー" if s.get("free") else zone(s["x"], s["y"], hoop, s["points"], half)
         me = paths.get(s["id"])
         t = s["t"] - .2
         gaps = [math.dist((s["x"], s["y"]), q) for k in paths.values() if me and k.team != me.team and (q := k.at(t))]
         s["gap"] = round(min(gaps), 1) if gaps else None
     out = []
     for team in (0, 1):
-        own = [s for s in shots if s["id"] in paths and paths[s["id"]].team == team and result(s)]
+        own = [s for s in shots if s["id"] in paths and paths[s["id"]].team == team and result(s) and not s.get("free")]
         rows = {}
         for s in own:
             names = [("place", s["zone"])] + ([("guard", "フリー" if s["gap"] >= OPEN else "相手が近い")] if s["gap"] is not None else [])

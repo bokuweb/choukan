@@ -137,6 +137,15 @@ class FlightTest(unittest.TestCase):
         f = {"start": 1.0, "end": 1.5, "hoop": 0, "from": [[8.5, 7.5]], "to": [], "path": []}
         self.assertEqual(flight.shots([f], [], {}, pl.HOOPS, {}, half=True)[0]["points"], 2)
 
+    def test_free_throw_needs_a_still_shooter_on_the_line_with_nobody_near(self):
+        stay = lambda id, team, x, y, move=0: {"id": id, "team": team, "points": [[n / 10, x + move * n / 10, y] for n in range(41)]}
+        rival, hoop = stay(2, 1, 3, 10), pl.HOOPS[0]
+        free = lambda me, other=rival: flight.free_throw(me, 4.0, hoop, [me, other])
+        self.assertTrue(free(stay(1, 0, 5.8, 7.5)))
+        self.assertFalse(free(stay(1, 0, 8.5, 7.5)))
+        self.assertFalse(free(stay(1, 0, 4.0, 7.5, .6)))
+        self.assertFalse(free(stay(1, 0, 5.8, 7.5), stay(2, 1, 4.8, 7.5)))
+
     def test_shot_is_not_a_pass_to_rebounder(self):
         tracks = [{"id": i, "team": 0, "points": [[t / 10, 2.0 * i, 5.0] for t in range(60)]} for i in (1, 3)]
         path = [[t / 10, 0, 0, .5, [[2.0 if t < 20 else 6.0, 5.0]]] for t in range(50) if not 20 <= t <= 30]

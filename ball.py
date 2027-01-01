@@ -305,12 +305,24 @@ def _carriers(ball, players, flights, shooters, bridge, min_hold):
     return [r for r in runs if r[2] - r[1] >= min_hold or any(r[1] - 0.15 <= e <= r[2] + 0.15 for e in edges)]
 
 
+TOUCH, NEXT = 0.1, 0.2  # 秒。これより短く持ち、すぐ次の人が持っていたら、ボールが横を通っただけとする
+
+
+def passed_by(runs, flights):
+    """runs から、ボールが横を通っただけの人を除く。受けてから渡すには短すぎる保持が当たる。打った人は残す。"""
+    shots = [f["start"] for f in flights if f["hoop"] is not None]
+    return [
+        r for r, after in zip(runs, [*runs[1:], None])
+        if after is None or after[0] == r[0] or r[2] - r[1] > TOUCH or after[1] - r[2] > NEXT or any(r[1] - 0.2 <= s <= r[2] + 0.2 for s in shots)
+    ]
+
+
 def possession(ball, tracks, flights=(), min_hold=0.3, bridge=1.5, max_pass=2.5):
     """保持区間とパス。飛んでいる間は誰も保持していないとし、放した人と受けた人を手がかりに加える。"""
     players = [k for k in tracks if k["team"] >= 0]
     team = {k["id"]: k["team"] for k in players}
     shooters = shooters_of(ball, tracks, flights)
-    runs = _carriers(ball, players, flights, shooters, bridge, min_hold)
+    runs = passed_by(_carriers(ball, players, flights, shooters, bridge, min_hold), flights)
     holds = []
     for id, a, b in runs:
         if holds and holds[-1]["id"] == id and a - holds[-1]["end"] <= bridge and not any(f["hoop"] is not None and holds[-1]["end"] <= f["start"] <= a for f in flights):

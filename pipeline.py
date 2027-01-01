@@ -543,10 +543,11 @@ def path_length(t, p, max_gap=1.0):
     return float(step[np.diff(t) <= max_gap].sum())
 
 
-def adopt(tracks, share=0.25, fast=7.0):
+def adopt(tracks, share=0.25, fast=7.0, seen=0.7, long=3.0):
     """名前のない短い断片を、その間だけ見失っていた選手の軌跡に足す。行き先が1人に決まるものだけ。
 
     share: 両方が映っている割合の上限。fast: 前後の位置から届く速さ(m/秒)
+    seen, long: 「1人だけいない」とみなす、ほかの味方が映っている割合と、断片の長さ(秒)
     """
     for part in [k for k in tracks if k["team"] >= 0 and not k["name"]]:
         fit = []
@@ -560,7 +561,11 @@ def adopt(tracks, share=0.25, fast=7.0):
                 continue
             a, b = bisect.bisect_left(times, new[0][0]), bisect.bisect_left(times, new[-1][0])
             ends = [(new[0], k["points"][a - 1])] * (a > 0) + [(new[-1], k["points"][min(b, len(times) - 1)])] * (b < len(times))
-            if all(math.dist(p[1:], q[1:]) <= 1.5 + fast * abs(p[0] - q[0]) for p, q in ends):
+            # ほかの味方が見えていて1人だけいないなら、直前に別の人と取り違えて位置が離れていても、その人とみなす
+            span = {p[0] for p in part["points"]}
+            others = [len(span & {p[0] for p in m["points"]}) / len(span) for m in tracks if m is not k and m["team"] == k["team"] and m["name"]]
+            only = len(others) >= 2 and min(others) >= seen and part["points"][-1][0] - part["points"][0][0] >= long
+            if only or all(math.dist(p[1:], q[1:]) <= 1.5 + fast * abs(p[0] - q[0]) for p, q in ends):
                 fit.append((k, new))
         if len(fit) == 1:
             k, new = fit[0]

@@ -76,6 +76,14 @@ class AttackTest(unittest.TestCase):
         self.assertEqual(got, [(0, 0, "miss", 0, 0), (0, 6.5, "stop", 0, 0)])
         self.assertEqual(len(self.find([(1, 0, 3), (3, 4.5, 4.6), (1, 6.5, 10)], [(3, 1, "miss")])), 1)  # 触れただけ
 
+    def test_quick_steal_that_is_lost_again_is_an_attack(self):
+        holds = [(1, 0, 6), (3, 6.3, 7.7), (1, 8.5, 12)]
+        self.assertEqual(len(self.find(holds)), 1)  # 立ったままなら、再開前に渡しただけ
+        still = self.tracks
+        self.tracks = [{"id": id, "team": team, "points": [[n / 10, 1, 1 + run * max(0, n / 10 - 6)] for n in range(121)]} for id, team, run in ((1, 0, 0), (3, 1, 2))]
+        self.addCleanup(setattr, self, "tracks", still)
+        self.assertEqual([a[:3] for a in self.find(holds)], [(0, 0, "lost"), (1, 6.3, "lost"), (0, 8.5, "stop")])
+
     def test_check_ball_is_not_an_attack(self):
         # 3は守る側。再開のため1へ渡す
         self.assertEqual(self.find([(3, 0, 1.5), (1, 2, 6), (3, 7, 10)]), [(0, 2, "lost", 0, 0), (1, 7, "stop", 0, 0)])
@@ -110,6 +118,11 @@ class StatsTest(unittest.TestCase):
         s = tactics.stats(self.tracks, self.possession, self.shot(None, None), [])
         self.assertEqual([s["players"]["2"][k] for k in ("points", "tries", "unknown")], [0, 1, 1])
         self.assertEqual(s["players"]["3"]["rebounds"], 0)
+
+    def test_free_throw_gives_a_point_but_is_not_a_field_goal(self):
+        s = tactics.stats(self.tracks, self.possession, [{**self.shot(None, "made")[0], "points": 1, "free": True}], [])
+        self.assertEqual([s["players"]["2"][k] for k in ("points", "made", "tries", "free_made", "free_tries", "rate", "worth")], [1, 0, 0, 1, 1, None, None])
+        self.assertEqual(s["players"]["1"]["assists"], 0)
 
     def test_percentages_and_which_side_rebounded(self):
         shots = [{"t": 3.5, "end": 4.2, "id": 2, "points": 2, "far": True, "mark": None, "guess": "miss"},

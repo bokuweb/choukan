@@ -7,14 +7,18 @@ import math
 
 from tactics import STEP, result
 
-KINDS = ["トランジション", "P&R ハンドラー", "P&R ロールマン", "ハンドオフ", "カット", "ドライブ", "スポットアップ", "1対1", "オフェンスリバウンド", "その他"]
+KINDS = ["トランジション", "P&R ハンドラー", "P&R ロールマン", "ハンドオフ", "カット", "ドライブ", "スポットアップ", "インサイド", "1対1", "オフェンスリバウンド", "フリースロー", "その他"]
 SECOND = 4.0     # 秒。外れてからこの間に打ち直せば、オフェンスリバウンドからの攻撃
 FAST = 7.0       # 秒。自陣で始まり、これより早く終わればトランジション
 USED = 6.0       # 秒。スクリーンを使ってからこの間に終われば、そのスクリーンによる攻撃
 NEAR = 1.3       # m。受け渡しがこれより近ければハンドオフ
 RIM = 3.0        # m。ゴールのすぐ近く
+POST = 4.0       # 秒。ゴールの近くで受けてからこの間に打てばインサイド
+TOUCHED = 1.0    # 秒。相手がこれより短く触れただけなら、味方から続けて受けたとみなす
 CUT = 2.5        # m。受ける前の1.5秒で、これだけゴールへ近づいていればカット
 QUICK = 2.0      # 秒。受けてからこの間に打てばスポットアップ
+STILL = 1.8, 4.0  # mと秒。受けた所からこれだけしか動かず、この間に打てば、構えてからでもスポットアップ
+LOOSE = 2.0      # 秒。味方の保持がこの間をあけて続けば、記録に無くてもパスとみなす
 KEEP = 1.5       # 秒。これだけ持って自分で打てば1対1
 DRIVEN = 3.0     # m。2秒のあいだに続けてゴールへこれだけ近づけばドライブ
 DEEP = 4.0       # m。ドライブは、ゴールからこの距離まで入ったものだけ
@@ -22,6 +26,39 @@ ASIDE = 0.5      # m。ゴールへの直線からこれだけそれたら、左
 WING = 2.0       # m。コートの縦の中心線からこれより離れて始まれば、ミドルとベースラインを分ける
 PAINT = 5.8, 2.45  # m。制限区域の奥行きと、横幅の半分
 HELPED = 1.5     # m。付いていた人以外の相手がこれより寄れば、ヘルプが来た
+
+
+def joined(moves, team):
+    """守る側が触れただけで味方に届いたパスを、1本のパスにつなぐ。自分に戻ったものは、持ち続けたとみなして除く。"""
+    out, n = [], 0
+    while n < len(moves):
+        m = moves[n]
+        n += 1
+        if m["kind"] != "pass":
+            back = next((i for i in range(n, len(moves)) if team.get(moves[i]["to"]) == team.get(m["from"])), None)
+            if back is not None and moves[back]["t"] - m["end"] <= TOUCHED:
+                n = back + 1
+                if moves[back]["to"] != m["from"]:
+                    out.append({**moves[back], "t": m["t"], "from": m["from"], "kind": "pass"})
+                continue
+        out.append(m)
+    return out
+
+
+def filled(moves, holds, team):
+    """味方どうしの保持が続いているのに、間のパスが記録されていない所を補う。"""
+    out = list(moves)
+    for a, b in zip(holds, holds[1:]):
+        if (a["id"] != b["id"] and a["id"] in team and team[a["id"]] == team.get(b["id"]) and b["start"] - a["end"] <= LOOSE
+                and not any(m["end"] > a["end"] - .05 and m["t"] < b["start"] + .05 for m in moves)):
+            out.append({"t": a["end"], "end": b["start"], "from": a["id"], "to": b["id"], "kind": "pass"})
+    return sorted(out, key=lambda m: m["t"])
+
+
+def still(path, since, t):
+    """受けてから打つまで、ほとんど動いていないか。跳ぶと位置がずれるので、打つ直前は見ない。"""
+    way = [p for n in range(max(round((t - .3 - since) / STEP), 0) + 1) if (p := path.at(since + n * STEP))]
+    return len(way) > 1 and t - since <= STILL[1] and max(math.dist(p, way[-1]) for p in way) <= STILL[0]
 
 
 def caught(id, t, moves, since):
@@ -94,10 +131,13 @@ def finisher(attack, own, possession, paths):
     return (held[-1]["id"] if held else None), attack["end"]
 
 
-def kind(attack, own, who, t, screens, runs, possession, paths, hoop, half):
+def kind(attack, own, who, t, screens, runs, possession, paths, hoop, half, before=None):
     """攻撃の種類。終わらせた人が、どうやってその形になったかで決める。"""
     moves = possession["moves"]
-    if len(own) > 1 and own[-1]["t"] - own[-2]["end"] <= SECOND:
+    if own and own[-1].get("free"):
+        return "フリースロー"
+    # 相手がはじいて攻撃が切れていても、同じチームが外した直後に打ち直していれば続きとみなす
+    if own and before and result(before) != "made" and own[-1]["t"] - before["end"] <= SECOND:
         return "オフェンスリバウンド"
     if not half and t - attack["t"] <= FAST and (own or attack["result"] == "lost"):
         first = next((h for h in possession["holds"] if h["id"] in paths and paths[h["id"]].team == attack["team"] and h["end"] >= attack["t"]), None)
@@ -120,12 +160,14 @@ def kind(attack, own, who, t, screens, runs, possession, paths, hoop, half):
     if got and handoff(got, paths) and t - since <= USED:
         return "ハンドオフ"
     if got and t - since <= QUICK:
-        before, then, last = paths[who].at(since - 1.5), paths[who].at(since), (own[-1]["x"], own[-1]["y"])
-        if before and then and math.dist(last, hoop) <= RIM and math.dist(before, hoop) - math.dist(then, hoop) >= CUT:
+        start, then, last = paths[who].at(since - 1.5), paths[who].at(since), (own[-1]["x"], own[-1]["y"])
+        if start and then and math.dist(last, hoop) <= RIM and math.dist(start, hoop) - math.dist(then, hoop) >= CUT:
             return "カット"
+    if got and t - since <= POST and (p := paths[who].at(since)) and math.dist(p, hoop) <= RIM and math.dist((own[-1]["x"], own[-1]["y"]), hoop) <= RIM:
+        return "インサイド"
     if any(d["id"] == who and d["t"] >= since - .3 and t - d["end"] <= QUICK for d in runs):
         return "ドライブ"
-    if got and t - since <= QUICK:
+    if got and (t - since <= QUICK or still(paths[who], since, t)):
         return "スポットアップ"
     held = sum(min(h["end"], t) - max(h["start"], since) for h in possession["holds"] if h["id"] == who and h["end"] > since and h["start"] < t)
     return "1対1" if held >= KEEP else "その他"
@@ -138,6 +180,9 @@ def study(attacks, possession, shots, screens, paths, aim, fixed, half, losses=(
     losses: tactics.losses の結果。gone は [失った人, 取った人]。チェックボールなど、失ったと言えないものは None
     """
     out = []
+    team = {id: k.team for id, k in paths.items()}
+    possession = {**possession, "moves": joined(filled(possession["moves"], possession["holds"], team), team)}
+    last = [None, None]  # チームごとの、直前のシュート
     for a in attacks:
         hoop = aim(a)
         own = [s for s in shots if a["t"] - .01 <= s["t"] <= a["end"] + .01 and (s["id"] not in paths or paths[s["id"]].team == a["team"])]
@@ -146,8 +191,11 @@ def study(attacks, possession, shots, screens, paths, aim, fixed, half, losses=(
         a["gone"] = next(([lost, got] for lost, got, at in losses if at == a["end"] and lost in paths and paths[lost].team == a["team"]), None)
         for s in own:
             s["style"] = style(s, possession["moves"], possession["holds"], paths, hoop)
+        before = own[-2] if len(own) > 1 else last[a["team"]]
+        if own:
+            last[a["team"]] = own[-1]
         said = next((f["type"] for f in reversed(fixed) if a["t"] <= f["t"] <= a["end"]), None)
-        a.update(who=who, type=said or kind(a, own, who, t, screens, runs, possession, paths, hoop, half), fixed=bool(said),
+        a.update(who=who, type=said or kind(a, own, who, t, screens, runs, possession, paths, hoop, half, before), fixed=bool(said),
                  shots=[s["t"] for s in own], unsure=any(result(s) is None for s in own))
         out += runs
     for s in shots:

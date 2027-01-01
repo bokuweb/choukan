@@ -125,7 +125,7 @@ const ended=s=>s.mark||s.guess,who=id=>byId(id)?label(byId(id)):'不明',clockAt
 const attackAt=t=>S.attacks.find(a=>t>=a.t-.01&&t<=a.end+.01),shotAt=t=>S.shots.find(s=>s.t==t),shotsOf=a=>a.shots.map(shotAt).filter(Boolean);
 const cuts=()=>S.result.periods||[],periodOf=t=>cuts().filter(p=>p<=t).length,periodName=i=>i<4?`${i+1}Q`:`延長${i-3}`,inPeriod=t=>F.period<0||periodOf(t)==F.period;
 const STYLE={rim:'ゴール下',catch:'キャッチ&シュート',dribble:'ドリブルから',null:'その他'},SIDE={left:'左へ',right:'右へ',null:'まっすぐ'};
-const shotText=s=>`${s.points}点 ${{made:'成功',miss:'失敗'}[ended(s)]||'成否不明'}`;
+const shotName=s=>s.free?'フリースロー':s.points+'点',shotText=s=>`${shotName(s)} ${{made:'成功',miss:'失敗'}[ended(s)]||'成否不明'}`;
 // 場面の長さ。at はその場面が属する攻撃を、直したあとでも探せる時刻
 const clip={attack:a=>({start:Math.max(a.t-1,0),end:a.end+1.5,at:(a.t+a.end)/2}),shot:s=>{const a=attackAt(s.t);return{start:Math.max(a?a.t-.5:0,s.t-5,0),end:s.end+1.5,at:s.t,shot:s.t}},drive:d=>({start:Math.max(d.t-1.5,0),end:d.end+2,at:d.t,drive:d.t}),pass:m=>({start:Math.max(m.t-1.5,0),end:m.end+3,at:m.t,pass:m.t})};
 const clipText=c=>{const a=attackAt(c.at),s=c.shot!=null&&shotAt(c.shot),d=c.drive!=null&&S.drives.find(d=>d.t==c.drive),m=c.pass!=null&&S.possession.moves.find(m=>m.t==c.pass);
@@ -148,7 +148,7 @@ function clipPanel(){const box=$('clip'),top=$('list')?.scrollTop||0;box.hidden=
   const g=b(saving?'書き出し中…':'動画で保存',save,saving);g.title='この並びの場面をつないだMP4。音は入りません';b('閉じる',()=>{L=null;clipPanel()});
   if(a){const row=tag(box,'div',{id:'chain'});for(const[t,n]of chain(a))tag(row,'button',{'data-t':t,title:'ここから再生',onclick:()=>{L.done=false;v.currentTime=Math.max(t-.5,0);v.play().catch(()=>{})}},`${clockAt(t)} ${n}`);
     const fix=tag(box,'div',{class:'bar'}),l=tag(fix,'label',{},'種類 '),k=tag(l,'select',{onchange:()=>edit({op:'type',t:a.t,name:k.value})});tag(k,'option',{value:''},a.fixed?'自動の推定に戻す':`${a.type}（推定）`);for(const n of S.kinds)tag(k,'option',{value:n},n);k.value=a.fixed?a.type:'';
-    if(s){const q=tag(fix,'span',{class:'bar'},`${who(s.id)} の${s.points}点シュート`);for(const[m,n]of[['made','成功'],['miss','失敗']])tag(q,'button',{'aria-pressed':ended(s)==m,title:s.mark?'記録済み':'推定',onclick:()=>edit({op:'shot',t:s.t,mark:s.mark==m?null:m})},n+(ended(s)==m&&!s.mark?'（推定）':''))}}
+    if(s){const q=tag(fix,'span',{class:'bar'},`${who(s.id)} の${s.free?'フリースロー':s.points+'点シュート'}`);for(const[m,n]of[['made','成功'],['miss','失敗']])tag(q,'button',{'aria-pressed':ended(s)==m,title:s.mark?'記録済み':'推定',onclick:()=>edit({op:'shot',t:s.t,mark:s.mark==m?null:m})},n+(ended(s)==m&&!s.mark?'（推定）':''))}}
   const ol=tag(box,'ol',{id:'list'});L.clips.forEach((x,i)=>{const q=tag(tag(ol,'li'),'button',{onclick:()=>go(i)},`${String(i+1).padStart(2,'0')}　${clipText(x)}`);if(i==L.i)q.setAttribute('aria-current',true)});ol.scrollTop=top;
   const on=ol.children[L.i];if(on.offsetTop-ol.offsetTop<top||on.offsetTop-ol.offsetTop+on.offsetHeight>top+ol.clientHeight)ol.scrollTop=on.offsetTop-ol.offsetTop}
 let saving=false;
@@ -161,10 +161,10 @@ function filters(box,f){pick1(box,'チーム',[[0,'A'],[1,'B']],F.team,k=>{F.tea
   if(cuts().length)pick1(box,'ピリオド',[[-1,'全体'],...Array.from({length:cuts().length+1},(_,i)=>[i,periodName(i)])],F.period,k=>{F.period=k;stats()});f?.()}
 // [見出し, 説明, 値, その数に入る場面, 表し方]。数と再生する場面が食い違わないよう、どちらも同じ並びから作る
 const pct=x=>(100*x).toFixed(1)+'%',sum=(x,f)=>x.reduce((n,q)=>n+f(q),0),ratio=(a,b)=>b?a/b:null;
-function shotCols(shots,clips){const out=S.half?2:3,K=x=>shots(x).filter(ended),M=x=>K(x).filter(s=>ended(s)=='made'),O=x=>K(x).filter(s=>s.points==out),OM=x=>M(x).filter(s=>s.points==out),c=x=>x.map(clip.shot);
-  return[['得点','',x=>sum(M(x),s=>s.points),x=>c(M(x))],['成功','決まったシュート',x=>M(x).length,x=>c(M(x))],['本数','成否の分かるシュート',x=>K(x).length,x=>c(K(x))],['成功率','',x=>ratio(M(x).length,K(x).length),x=>c(K(x)),pct],
+function shotCols(shots,clips){const out=S.half?2:3,A=x=>shots(x).filter(ended),D=x=>A(x).filter(s=>ended(s)=='made'),L=x=>A(x).filter(s=>s.free),K=x=>A(x).filter(s=>!s.free),M=x=>K(x).filter(s=>ended(s)=='made'),O=x=>K(x).filter(s=>s.points==out),OM=x=>M(x).filter(s=>s.points==out),c=x=>x.map(clip.shot);
+  return[['得点','フリースローを含む',x=>sum(D(x),s=>s.points),x=>c(D(x))],['成功','決まったシュート',x=>M(x).length,x=>c(M(x))],['本数','成否の分かるシュート。フリースローは除く',x=>K(x).length,x=>c(K(x))],['成功率','',x=>ratio(M(x).length,K(x).length),x=>c(K(x)),pct],
     [`${out}点 成功`,'',x=>OM(x).length,x=>c(OM(x))],[`${out}点 本数`,'',x=>O(x).length,x=>c(O(x))],[`${out}点 成功率`,'',x=>ratio(OM(x).length,O(x).length),x=>c(O(x)),pct],
-    ['実質成功率',`${out}点の価値を入れた成功率`,x=>ratio(sum(M(x),s=>s.points),K(x).length*(out-1)),x=>c(K(x)),pct],['成否不明','ほかの列には入れていません',x=>shots(x).length-K(x).length,x=>c(shots(x).filter(s=>!ended(s)))]]}
+    ['実質成功率',`${out}点の価値を入れた成功率`,x=>ratio(sum(M(x),s=>s.points),K(x).length*(out-1)),x=>c(K(x)),pct],['FT','フリースロー。成功 / 本数',x=>L(x).length?`${L(x).filter(s=>ended(s)=='made').length}/${L(x).length}`:0,x=>c(L(x))],['成否不明','ほかの列には入れていません',x=>shots(x).length-A(x).length,x=>c(shots(x).filter(s=>!ended(s)))]]}
 const VIEWS={
   type:{name:'攻撃の種類',key:a=>a.type,who:a=>a.who,clip:clip.attack,items:()=>S.attacks.filter(a=>a.team==F.team&&inPeriod(a.t)),
     cols:all=>[['攻撃','続けてボールを持った回数',x=>x.length,x=>x.map(clip.attack)],['割合','',x=>ratio(x.length,all.length),x=>x.map(clip.attack),pct],['1回あたり得点','成否不明の攻撃を除く',x=>{const k=x.filter(a=>!a.unsure);return ratio(sum(k,a=>a.points),k.length)},x=>x.filter(a=>!a.unsure).map(clip.attack),n=>n.toFixed(2)],...shotCols(x=>x.flatMap(shotsOf)),['失','ボールを失った攻撃。再開前に相手へ渡しただけのものは除く',x=>x.filter(a=>a.gone).length,x=>x.filter(a=>a.gone).map(clip.attack)]],
@@ -206,7 +206,7 @@ function passMap(){const box=$('pass');box.replaceChildren();if(!S.result||mode|
     r.insertCell().textContent=F.from==null?name:who(b);num(x.length,x.map(clip.pass),name+' のパス');r.insertCell().textContent=pct(x.length/total);num(good.length,good.map(clip.attack),name+' から得点');num(sure.length?(sum(sure,a=>a.points)/sure.length).toFixed(2):'—',sure.map(clip.attack),name+' のあった攻撃')}}
 // 選手の表。列が多いので3つに分ける。[見出し, 説明, 値]。割合は、成否の分からないシュートを除いて求める
 const mark=(n,r)=>n+(r.auto?'*':''),decimal=(x,n=0)=>x==null?'—':x.toFixed(n),tally=(m,t)=>t?`${m}/${t}`:'—',percent=x=>x==null?'—':Math.round(x)+'%',line=n=>n+(S.half?0:1)+'点';
-const GROUPS={得点:()=>[['得点','',r=>mark(r.points,r)],['シュート','成功 / 本数',r=>r.tries?mark(`${r.made}/${r.tries}`,r)+(r.unknown?` 不明${r.unknown}`:''):'—'],['成功率','成否の分からないシュートは除く',r=>percent(r.rate)],[line(1),'ラインの内側から。成功 / 本数',r=>tally(r.near_made,r.near_tries)],[line(1)+' 率','',r=>percent(r.near_rate)],[line(2),'ラインの外側から。成功 / 本数',r=>tally(r.far_made,r.far_tries)],[line(2)+' 率','',r=>percent(r.far_rate)],['1本あたり','シュート1本で取った点',r=>decimal(r.worth,2)]],
+const GROUPS={得点:()=>[['得点','',r=>mark(r.points,r)],['シュート','成功 / 本数',r=>r.tries?mark(`${r.made}/${r.tries}`,r)+(r.unknown?` 不明${r.unknown}`:''):'—'],['成功率','成否の分からないシュートは除く',r=>percent(r.rate)],[line(1),'ラインの内側から。成功 / 本数',r=>tally(r.near_made,r.near_tries)],[line(1)+' 率','',r=>percent(r.near_rate)],[line(2),'ラインの外側から。成功 / 本数',r=>tally(r.far_made,r.far_tries)],[line(2)+' 率','',r=>percent(r.far_rate)],['1本あたり','シュート1本で取った点',r=>decimal(r.worth,2)],['FT','フリースロー。成功 / 本数。シュートの本数と成功率には入れない',r=>tally(r.free_made,r.free_tries)]],
 プレー:()=>[['リバウンド','',r=>r.rebounds||'—'],['攻','味方が外したシュートを取った回数',r=>r.offensive||'—'],['守','相手が外したシュートを取った回数',r=>r.defensive||'—'],['アシスト','',r=>r.assists||'—'],['パス','',r=>r.passes||'—'],['失 †','相手に奪われた回数',r=>r.turnovers||'—'],['奪 †','相手から奪った回数',r=>r.steals||'—'],['スクリーン','かけた回数',r=>r.screens||'—'],['保持 秒','ボールを持っていた時間',r=>decimal(r.held,1)]],
 動き:()=>[['距離 m','映っていた間に動いた距離',r=>decimal(r.distance)],['1分あたり m','',r=>decimal(r.pace)],['速い時 m/秒','1秒間の平均の速さで、上から0.5%の値',r=>decimal(r.top,1)],['映っていた 秒','',r=>decimal(r.seconds)]]};
 let group='得点';
@@ -219,7 +219,7 @@ function stats(){const box=$('stats');box.replaceChildren();tabs();report();pass
     b.onclick=async()=>{edit({op:'update',id:k.id,team:k.team==1?-1:k.team+1})};r.insertCell().append(b);for(const q of COLS)r.insertCell().textContent=x?q[2](x):'—'}
   const p=document.createElement('p'),d=document.createElement('button'),un=all[0].unknown+all[1].unknown;p.className='note';p.textContent='すべて映像からの自動集計です。* は成否を確かめていないシュートを含みます'+(un?`。成否不明の${un}本は得点に入れていません。シュート一覧で記録してください`:'');
   d.textContent='CSVで保存';d.onclick=csv;if(group=='プレー')p.textContent+='。† は参考です。ボールを渡しただけの場面が混じることや、数えもらすことがあります';const wrap=document.createElement('div');wrap.style.overflowX='auto';wrap.append(tb);box.append(pickers,wrap,p,d)}
-function csv(){const K=['points','made','tries','rate','near_made','near_tries','near_rate','far_made','far_tries','far_rate','worth','unknown','auto','assists','rebounds','offensive','defensive','passes','turnovers','steals','screens','held','distance','pace','top','seconds'],H=['選手','チーム','得点','成功','シュート','成功率%',...[1,2].flatMap(n=>[line(n)+'成功',line(n)+'シュート',line(n)+'成功率%']),'1本あたり得点','成否不明','未確認','アシスト','リバウンド','攻撃リバウンド','守備リバウンド','パス','失(参考)','奪(参考)','スクリーン','保持秒','距離m','1分あたり距離m','速い時m/秒','映っていた秒'];
+function csv(){const K=['points','made','tries','rate','near_made','near_tries','near_rate','far_made','far_tries','far_rate','free_made','free_tries','worth','unknown','auto','assists','rebounds','offensive','defensive','passes','turnovers','steals','screens','held','distance','pace','top','seconds'],H=['選手','チーム','得点','成功','シュート','成功率%',...[1,2].flatMap(n=>[line(n)+'成功',line(n)+'シュート',line(n)+'成功率%']),'フリースロー成功','フリースロー','1本あたり得点','成否不明','未確認','アシスト','リバウンド','攻撃リバウンド','守備リバウンド','パス','失(参考)','奪(参考)','スクリーン','保持秒','距離m','1分あたり距離m','速い時m/秒','映っていた秒'];
   const esc=x=>{x=String(x??'');if(/^[=+\-@\t]/.test(x))x="'"+x;return /[",\n]/.test(x)?`"${x.replaceAll('"','""')}"`:x},rows=[H,...S.stats.teams.map((r,i)=>['合計','AB'[i],...K.map(k=>r[k])]),...tracks().map(k=>[label(k),'AB'[k.team],...K.map(q=>S.stats.players[k.id][q])])];
   download(new Blob(['\ufeff'+rows.map(r=>r.map(esc).join(',')).join('\r\n')],{type:'text/csv'}),S.name.replace(/\.[^.]*$/,'')+'-stats.csv')}
 const ENDS={made:'得点',miss:'失敗',unknown:'成否不明',lost:'失う',stop:'中断'};
@@ -262,7 +262,7 @@ function shotList(){const box=$('shots');box.replaceChildren();if(!S.result||mod
   if(!S.result.flights||!S.result.hoops.length){p.textContent=S.result.flights?'リングが画面に映っていないか、位置を計算できないため、シュートは調べていません':'この結果にはシュートの情報がありません。もう一度解析してください';return box.append(p)}
   if(!S.shots.length){p.textContent='シュートは見つかりませんでした';return box.append(p)}
     for(const s of S.shots){const li=document.createElement('li'),k=byId(s.id),b=document.createElement('button'),n=document.createElement('span');b.textContent=`${s.t.toFixed(1)}秒 ${k?label(k):'不明'}`;b.title='この場面へ移動';b.onclick=()=>jump(s.t-.3);
-    n.textContent=`${s.points}点 ${s.distance.toFixed(1)} m${s.close?'（ライン際、要確認）':''}${!s.mark&&s.guess?` 推定: ${s.guess=='made'?'成功':'失敗'}`:''}`;li.append(b,n);
+    n.textContent=`${shotName(s)} ${s.distance.toFixed(1)} m${s.close?'（ライン際、要確認）':''}${!s.mark&&s.guess?` 推定: ${s.guess=='made'?'成功':'失敗'}`:''}`;li.append(b,n);
     for(const[m,l]of[['made','成功'],['miss','失敗']]){const q=document.createElement('button');q.textContent=l;q.setAttribute('aria-pressed',s.mark==m);q.onclick=()=>edit({op:'shot',t:s.t,mark:s.mark==m?null:m});li.append(q)}
     const x=document.createElement('button');x.textContent='シュートではない';x.onclick=()=>edit({op:'shot',t:s.t,mark:'none'});li.append(x);ol.append(li)}
   p.textContent='推定はそのままスタッツに数えます。違っていれば「成功」「失敗」で直してください';box.append(ol,p)}

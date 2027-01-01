@@ -88,7 +88,19 @@ class KindTest(unittest.TestCase):
         self.assertEqual(self.find(go((8, 11), (6, 9), 4, 6), [shot(6.5, 2, 6, 9)], screens=[used])[0], "P&R ハンドラー")
         rolled = {"t": 2.0, "end": 2.5, "by": 2, "for": 1}
         self.assertEqual(self.find(still(3, 8), [shot(4.0, 2, 3, 8)], screens=[rolled])[0], "P&R ロールマン")
-        self.assertEqual(self.find(still(3, 8), [shot(4.0, 2, 3, 8)], screens=[{**rolled, "t": 5.0, "end": 5.5}])[0], "スポットアップ")
+        self.assertEqual(self.find(still(3, 8), [shot(4.0, 2, 3, 8)], screens=[{**rolled, "t": 5.0, "end": 5.5}])[0], "インサイド")
+
+    def test_standing_still_is_a_spot_up_even_after_a_pause(self):
+        self.assertEqual(self.find(still(8, 11), [shot(6.3, 2, 8, 11)])[0], "スポットアップ")
+        self.assertEqual(self.find(still(8, 11), [shot(7.9, 2, 8, 11)])[0], "1対1")
+
+    def test_pass_touched_by_a_defender_or_missing_from_the_list(self):
+        touched = [{"t": 3.0, "end": 3.2, "from": 1, "to": 3, "kind": "turn"}, {"t": 3.3, "end": 3.5, "from": 3, "to": 2, "kind": "turn"}]
+        self.assertEqual(self.find(still(8, 11), [shot(4.5, 2, 8, 11)], moves=touched)[0], "スポットアップ")
+        self.assertEqual(self.find(still(8, 11), [shot(4.5, 2, 8, 11)], moves=[])[0], "スポットアップ")
+
+    def test_free_throw(self):
+        self.assertEqual(self.find(still(5.8, 7.5), [{**shot(4.5, 2, 5.8, 7.5), "free": True}])[0], "フリースロー")
 
     def test_second_chance(self):
         self.assertEqual(self.find(still(3, 8), [shot(4.0, 2, 3, 8, "miss"), shot(6.0, 2, 3, 8)])[0], "オフェンスリバウンド")
