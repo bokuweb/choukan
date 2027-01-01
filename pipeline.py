@@ -13,6 +13,7 @@ from scipy.optimize import linear_sum_assignment
 import ball
 import flight
 import jersey
+import scout
 import tactics
 
 LENGTH, WIDTH = 28.0, 15.0  # FIBA (m)。原点は左エンドラインの奥の角
@@ -729,15 +730,18 @@ def keep_teams(tracks, before, near=0.7):
 def derive(result, half):
     """保持・パス・シュート・スクリーン・スタッツは保存せず、手で直した後の軌跡から毎回求める。"""
     if not result:
-        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None}
+        return {"possession": None, "shots": [], "screens": [], "attacks": [], "links": [], "stats": None, "lapses": [], "spots": [[], []], "worth": [[], []]}
     marks = result.get("marks", {})
     # 人が「シュートではない」とした飛球は、パスとして扱う
     flights = [{**f, "hoop": None} if marks.get(str(f["start"])) == "none" else f for f in result.get("flights", [])]
     found = ball.possession(result.get("ball", []), result["tracks"], flights)
     shooters = found.pop("shooters")
     shots = flight.shots(flights, result["tracks"], marks, HOOPS, shooters, half)
-    screens = tactics.screens(result["tracks"], found["holds"], shots)
-    return {"possession": found, "shots": shots, "screens": screens, "attacks": tactics.attacks(result["tracks"], found, shots, screens),
+    hidden = result.get("hidden", {})  # 人が「違う」とした候補の時刻
+    screens = [s for s in tactics.screens(result["tracks"], found["holds"], shots) if not any(abs(s["t"] - t) <= .5 for t in hidden.get("screen", []))]
+    attacks = tactics.attacks(result["tracks"], found, shots, screens)
+    more = scout.study(result["tracks"], found, shots, screens, attacks, result.get("plays", []), hidden.get("lapse", []), HOOPS, half)
+    return {"possession": found, "shots": shots, "screens": screens, "attacks": attacks, **more,
             "links": tactics.links(found["moves"]), "stats": tactics.stats(result["tracks"], found, shots, screens)}
 
 

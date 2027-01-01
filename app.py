@@ -30,6 +30,7 @@ password = None  # 他の端末からも開けるようにしたときだけ使�
 project = {"image": [], "court": [], "half": False, "result": None}
 job = {"running": False, "live": False, "progress": 0.0, "error": None, "updates": 0, "until": 0.0}
 latest = None  # 撮影中の (結果, スタッツなど)
+memo = None  # 最後に求めた (結果, ハーフコートか, スタッツなど)
 source = None  # 撮影中の録画
 detector = None  # 準備中の検出器
 history = []  # 元に戻す用。起動中だけ保持する
@@ -48,13 +49,14 @@ class Analysis(BaseModel):
 
 
 class Edit(BaseModel):
-    op: Literal["merge", "split", "swap", "update", "shot", "undo"]
+    op: Literal["merge", "split", "swap", "update", "shot", "play", "hide", "undo"]
     id: int = 0
     other: int = 0
     t: float = 0
     name: str | None = None
     team: int | None = None  # 0, 1 = チーム / -1 = 除外
     mark: Literal["made", "miss", "none"] | None = None  # none = シュートではない
+    kind: Literal["screen", "lapse"] | None = None  # hide のとき、どの候補か
 
 
 def store_for(video):
@@ -88,7 +90,13 @@ def video_size():
 def derived():
     result = project["result"]
     # 撮影中の分は、集計と一緒に別のプロセスで求めてある
-    return latest[1] if latest and latest[0] is result else pl.derive(result, project["half"])
+    global memo
+    if latest and latest[0] is result:
+        return latest[1]
+    # 修正のたびに結果は新しく作られるので、同じものなら計算し直さない
+    if memo is None or memo[0] is not result or memo[1] != project["half"]:
+        memo = result, project["half"], pl.derive(result, project["half"])
+    return memo[2]
 
 
 @app.get("/")
@@ -245,6 +253,18 @@ async def guard(request: Request, call_next):
     return await call_next(request)
 
 
+@app.get("/api/similar")
+def similar(t: float):
+    result = project["result"]
+    if not result:
+        raise HTTPException(400, "先に解析してください")
+    found = derived()
+    try:
+        return pl.scout.alike(t, result["tracks"], found["shots"], found["attacks"], pl.HOOPS, project["half"])
+    except ValueError as x:
+        raise HTTPException(400, str(x))
+
+
 @app.post("/api/edit")
 def edit(e: Edit):
     with lock:
@@ -264,6 +284,18 @@ def edit(e: Edit):
                     raise ValueError("シュートがありません")
                 marks = {k: m for k, m in result.get("marks", {}).items() if k != key}
                 new = {**result, "marks": {**marks, key: e.mark} if e.mark else marks, "edited": True}
+            elif e.op == "play":
+                attack = next((a for a in derived()["attacks"] if a["t"] - .01 <= e.t <= a["end"] + .01), None)
+                if not attack:
+                    raise ValueError("攻撃がありません")
+                name = (e.name or "").strip()[:20]
+                rest = [p for p in result.get("plays", []) if not attack["t"] <= p["t"] <= attack["end"]]
+                new = {**result, "plays": rest + [{"t": round((attack["t"] + attack["end"]) / 2, 3), "name": name}] * bool(name), "edited": True}
+            elif e.op == "hide":
+                if not e.kind:
+                    raise ValueError("候補の種類がありません")
+                hidden = result.get("hidden", {})
+                new = {**result, "hidden": {**hidden, e.kind: [*hidden.get(e.kind, []), e.t]}, "edited": True}
             else:
                 new = {**result, "edited": True, "tracks": {
                     "merge": lambda k: edits.merge(k, e.id, e.other),
