@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::geometry::Box4;
-use crate::num::{P, dist, least, most, round, whole};
+use crate::image::Image;
+use crate::num::{P, dist, least, median, most, round, whole};
 use crate::track::{Flight, Seen, Track};
 
 const NEARBY: f64 = 0.6; // ここまでの人は、持っていた可能性があるとして残す(単位は下と同じ)
@@ -49,7 +50,48 @@ pub fn center(b: &Found) -> P {
     ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
 }
 
-/// 同じ場所に出続ける候補(ゴール、床の模様など)を除く。
+/// 候補の中央の色味。明るさを除き、灰色を (0, 0) とする
+pub fn tint(frame: &Image, b: &Found) -> P {
+    let (w, h) = (b[2] - b[0], b[3] - b[1]);
+    let [x1, y1, x2, y2] = [b[0] + 0.25 * w, b[1] + 0.25 * h, b[2] - 0.25 * w + 1.0, b[3] - 0.25 * h + 1.0].map(|v| v.max(0.0) as usize);
+    let part = frame.crop(x1, y1, x2, y2);
+    let [b, g, r] = [0, 1, 2].map(|n| part.data.iter().skip(n).step_by(3).map(|&v| v as f64).sum::<f64>());
+    let all = b + g + r;
+    if all > 0.0 { (r / all - 1.0 / 3.0, g / all - 1.0 / 3.0) } else { (0.0, 0.0) }
+}
+
+/// ボールの色から外れた候補(服の白い印、床の影など)の信頼度を下げ、合う候補は上げる。
+///
+/// ボールの色は、その映像で確かに見えている候補から決める。灰色に近いボールや、まだ確かな候補が少ないときは何もしない。
+pub fn weigh_by_tint(frames: &mut [(f64, Vec<Found>)], tints: &[Vec<P>]) {
+    const SURE: f64 = 0.5; // ボールの色を決めるのに使う候補の信頼度
+    const ENOUGH: usize = 20;
+    const PLAIN: f64 = 0.03; // これより灰色に近いボールは、色では見分けられない
+    const PALE: f64 = 0.35; // 色味がボールのこの割合に届かなければ、信頼度を下げる。手で隠れると薄まるので、低めにする
+    let sure: Vec<P> = frames.iter().zip(tints).flat_map(|((_, balls), t)| balls.iter().zip(t)).filter(|(b, _)| b[4] >= SURE).map(|(_, t)| *t).collect();
+    if sure.len() < ENOUGH {
+        return;
+    }
+    let mid = (median(sure.iter().map(|t| t.0).collect()), median(sure.iter().map(|t| t.1).collect()));
+    let full = mid.0.hypot(mid.1);
+    if full < PLAIN {
+        return;
+    }
+    let spread = median(sure.iter().map(|&t| dist(t, mid)).collect());
+    for ((_, balls), tints) in frames.iter_mut().zip(tints) {
+        for (b, &t) in balls.iter_mut().zip(tints) {
+            if (t.0 * mid.0 + t.1 * mid.1) / (full * full) < PALE {
+                b[4] *= 0.3;
+            } else if dist(t, mid) < 3.0 * spread {
+                b[4] = b[4].max((1.5 * b[4]).min(SURE));
+            }
+        }
+    }
+}
+
+/// 同じ場所に出続ける候補(ゴール、床の模様、得点係の服の印など)を除く。
+///
+/// 広い範囲では多くのコマに出るものだけを、ほぼ同じ点に出るものは少ないコマ数でも除く。
 fn drop_static(frames: &[(f64, Vec<Found>)], width: f64) -> Vec<(f64, Vec<Found>)> {
     let cell = width / 128.0;
     let grid = |b: &Found| { let c = center(b); (whole(c.0 / cell), whole(c.1 / cell)) };
@@ -62,7 +104,20 @@ fn drop_static(frames: &[(f64, Vec<Found>)], width: f64) -> Vec<(f64, Vec<Found>
         }
     }
     let limit = (0.3 * frames.len() as f64).max(5.0);
-    frames.iter().map(|(t, balls)| (*t, balls.iter().filter(|b| (count[&grid(b)] as f64) < limit).copied().collect())).collect()
+    let fine = width / 512.0;
+    let spot = |b: &Found| { let c = center(b); (whole(c.0 / fine), whole(c.1 / fine)) };
+    let around = |g: (i64, i64)| (0..9).map(move |n| (g.0 + n / 3 - 1, g.1 + n % 3 - 1));
+    let mut seen: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (n, (_, balls)) in frames.iter().enumerate() {
+        for g in balls.iter().map(spot).collect::<HashSet<_>>() {
+            seen.entry(g).or_default().push(n);
+        }
+    }
+    let most = (0.03 * frames.len() as f64).max(50.0);
+    let stuck: HashSet<(i64, i64)> = seen.keys().copied().filter(|&g| {
+        around(g).filter_map(|g| seen.get(&g)).flatten().collect::<HashSet<_>>().len() as f64 >= most
+    }).collect();
+    frames.iter().map(|(t, balls)| (*t, balls.iter().filter(|b| (count[&grid(b)] as f64) < limit && !stuck.contains(&spot(b))).copied().collect())).collect()
 }
 
 /// 選手の足元にある候補は、靴の誤検出が多いので信頼度を割り引く。
@@ -213,17 +268,26 @@ const GONE_FAR: f64 = 3.0;
 
 /// 近くにいた人と、その離れ具合。選手でない人(審判など)は None にまとめる。
 type Near = Vec<(Option<i64>, f64)>;
+const SAME: f64 = 1.5; // m。箱の足元と軌跡がこれより離れていたら、別の人とする
 
 fn nearby(reach: &[Vec<f64>], players: &[&Track], t: f64) -> Near {
     let there: Vec<_> = players.iter().filter_map(|k| Some((here(k, t)?, k.id))).collect();
+    // 人が重なると足元がずれ、1人に2つの箱が付いたり、誰にも付かない箱が出たりする。
+    // 近い組から1対1で決め、余った箱は、まだ箱のない選手に少し遠くまで許して付ける
+    let mut pairs: Vec<_> = reach.iter().enumerate().flat_map(|(n, r)| there.iter().map(move |&(p, id)| (dist(p, (r[0], r[1])), n, id))).filter(|x| x.0 <= SAME).collect();
+    pairs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mut whose: Vec<Option<i64>> = vec![None; reach.len()];
+    for (_, n, id) in pairs {
+        if whose[n].is_none() && !whose.contains(&Some(id)) {
+            whose[n] = Some(id);
+        }
+    }
     let mut out: Near = vec![];
     for (n, r) in reach.iter().enumerate() {
         let d = r.get(2).copied().unwrap_or(0.05 * n as f64); // 古い保存データには離れ具合がない
-        let (gap, id) = least(there.iter().map(|&(p, id)| (dist(p, (r[0], r[1])), Some(id))), |x| *x).unwrap_or((9.0, None));
-        let id = if gap <= 1.0 { id } else { None };
-        match out.iter_mut().find(|x| x.0 == id) {
+        match out.iter_mut().find(|x| x.0 == whose[n]) {
             Some(x) => x.1 = d.min(x.1),
-            None => out.push((id, d.min(9.0))),
+            None => out.push((whose[n], d.min(9.0))),
         }
     }
     out
@@ -358,7 +422,7 @@ pub type Run = (i64, f64, f64);
 /// 状態として、試合全体で食い違いが最も少ない並びを求める(ビタビ法)。
 fn carriers(ball: &[Seen], players: &[&Track], flights: &[Flight], shooters: &[(f64, Option<i64>)]) -> Vec<Run> {
     const BRIDGE: f64 = 1.5;
-    const MIN_HOLD: f64 = 0.3;
+    const MIN_HOLD: f64 = 0.25; // 0.1秒ごとのコマで4つ分。0.3ちょうどにすると、小数の誤差で落ちることがある
     if players.is_empty() {
         return vec![];
     }
@@ -462,6 +526,7 @@ fn carriers(ball: &[Seen], players: &[&Track], flights: &[Flight], shooters: &[(
 // 秒。これより短く持ち、すぐ次の人が持っていたら、ボールが横を通っただけとする
 const TOUCH: f64 = 0.1;
 const NEXT: f64 = 0.2;
+const BESIDE_HOLD: f64 = 0.5; // 秒。敵の受け渡しの間で、これより短い保持は数えない
 
 /// ボールが横を通っただけの人を除く。受けてから渡すには短すぎる保持が当たる。打った人は残す。
 pub fn passed_by(runs: &[Run], flights: &[Flight]) -> Vec<Run> {
@@ -479,7 +544,14 @@ pub fn possession(ball: &[Seen], tracks: &[Track], flights: &[Flight]) -> (Posse
     let shooters = shooters(ball, tracks, flights);
     let shot = |a: f64, b: f64| flights.iter().any(|f| f.hoop.is_some() && a <= f.start && f.start <= b);
     let mut holds: Vec<Hold> = vec![];
-    for (id, start, end) in passed_by(&carriers(ball, &players, flights, &shooters), flights) {
+    let runs = passed_by(&carriers(ball, &players, flights, &shooters), flights);
+    // 同じ側の受け渡しの間に、敵が一瞬だけ持つことはまずない。投げたボールのそばにいただけとみなす
+    let beside = |n: usize| n > 0 && runs.get(n + 1).is_some_and(|c| {
+        let (a, b) = (runs[n - 1], runs[n]);
+        b.2 - b.1 <= BESIDE_HOLD && team[&a.0] == team[&c.0] && team[&a.0] != team[&b.0]
+            && b.1 - a.2 <= 1.5 && c.1 - b.2 <= 1.5 && !shot(b.1 - 0.2, b.2 + 0.2)
+    });
+    for (id, start, end) in (0..runs.len()).filter(|&n| !beside(n)).map(|n| runs[n]) {
         match holds.last_mut() {
             Some(h) if h.id == id && start - h.end <= 1.5 && !shot(h.end, start) => h.end = end,
             _ => holds.push(Hold { id, start, end }),
@@ -533,6 +605,65 @@ mod tests {
     fn shooter(path: &[Seen], tracks: &[Track], f: Flight) -> Option<i64> {
         let t = f.start;
         possession(path, tracks, &[f]).1.iter().find(|s| s.0 == t).unwrap().1
+    }
+
+    #[test]
+    fn opponent_beside_a_pass_is_not_a_holder() {
+        // 1番(7m)から3番(11m)へのパスが、敵の2番(9m)のそばを通る
+        let tracks = [track(1, 0, 7.0, 60), track(2, 1, 9.0, 60), track(3, 0, 11.0, 60)];
+        let path = |near: i64| (0..60).map(|t| {
+            let x = if t < 20 { 7.0 } else if t < 20 + near { 9.0 } else { 11.0 };
+            (t as f64 / 10.0, 0.0, 0.0, 0.5, vec![vec![x, 5.0, 0.0]])
+        }).collect::<Vec<Seen>>();
+        assert_eq!(kinds(&path(4), &tracks, &[]), ["pass"]);
+        assert_eq!(kinds(&path(15), &tracks, &[]), ["turnover", "turnover"]); // 長く持てば、奪って奪い返された
+    }
+
+    #[test]
+    fn crowded_boxes_go_to_different_players() {
+        // 重なって足元がずれ、どちらの箱も1番の軌跡に近い。遠い方は、まだ箱のない2番のものとする
+        let players = [track(1, 0, 7.0, 10), track(2, 0, 8.5, 10)];
+        let all: Vec<&Track> = players.iter().collect();
+        let near = nearby(&[vec![7.6, 5.0, 0.0], vec![7.1, 5.0, 0.2]], &all, 0.5);
+        assert_eq!(near, [(Some(2), 0.0), (Some(1), 0.2)]);
+        assert_eq!(nearby(&[vec![12.0, 5.0, 0.1]], &all, 0.5), [(None, 0.1)]);
+    }
+
+    #[test]
+    fn ball_colour_is_learned_from_sure_finds() {
+        let (ball, logo) = ((0.07, 0.02), (0.005, 0.0));
+        let frame = |n: usize| (n as f64, vec![spot(50.0, 50.0, 0.8), spot(90.0, 50.0, 0.2), spot(20.0, 50.0, 0.2)]);
+        let run = |count: usize, ball: P| {
+            let mut frames: Vec<_> = (0..count).map(frame).collect();
+            let tints: Vec<_> = (0..count).map(|n| vec![(ball.0 + 0.001 * (n % 3) as f64, ball.1), logo, ball]).collect();
+            weigh_by_tint(&mut frames, &tints);
+            frames[1].1.iter().map(|b| round(b[4], 2)).collect::<Vec<_>>()
+        };
+        assert_eq!(run(30, ball), [0.8, 0.06, 0.3]);
+        assert_eq!(run(5, ball), [0.8, 0.2, 0.2]); // 確かな候補が足りない
+        assert_eq!(run(30, (0.01, 0.0)), [0.8, 0.2, 0.2]); // 白いボール
+    }
+
+    #[test]
+    fn tint_ignores_brightness() {
+        let image = |k: u8| Image::new(20, 20, [10 * k, 20 * k, 30 * k].repeat(400));
+        let (dark, light) = (tint(&image(2), &spot(10.0, 10.0, 0.5)), tint(&image(8), &spot(10.0, 10.0, 0.5)));
+        assert!(dist(dark, (1.0 / 6.0, 0.0)) < 1e-9 && dist(dark, light) < 1e-9);
+        assert_eq!(tint(&image(2), &spot(99.0, 99.0, 0.5)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mark_on_a_standing_person_is_dropped() {
+        // 得点係の服の印のように、全体の一部のコマだけで同じ点に出る候補。動くボールは残す
+        let frames: Vec<_> = (0..1000).map(|n| {
+            let mut balls = vec![spot(200.0 + n as f64, 300.0, 0.3)];
+            if n % 5 == 0 {
+                balls.push(spot(900.0, 100.0, 0.4));
+            }
+            (n as f64 / 10.0, balls)
+        }).collect();
+        let left = drop_static(&frames, 1280.0);
+        assert!(left.iter().all(|f| f.1.len() == 1 && f.1[0][1] > 200.0));
     }
 
     #[test]
