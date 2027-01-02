@@ -1,4 +1,4 @@
-//! Python版が保存した検出(samples/outdoor/labels/export.py の出力)から軌跡などを求めて書き出す。照合に使う。
+//! full が保存した観測から軌跡などを求めて書き出す。判定だけを測り直すときに使う。使い方: compile 保存先(拡張子なし)
 use anyhow::Result;
 use choukan::{air::Nets, compile::{Snapshot, compile}, stitch::{Frame, Person}};
 use serde_json::{Value, from_value};

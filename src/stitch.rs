@@ -712,6 +712,40 @@ fn adopt(mut tracks: Vec<Track>) -> Vec<Track> {
     tracks
 }
 
+/// 同じチームに同じ番号の人が2人できたら、長く映っている方を本人とする。
+///
+/// 断片が一瞬だけ重なると、残りが集まってもう1人になることがある。本人が映っていない間の分は、走って間に合う位置なら本人に戻す。
+fn namesakes(mut tracks: Vec<Track>) -> Vec<Track> {
+    const SPLIT: f64 = 1.0; // 秒。これより長く途切れたら、別々に見る
+    let mut order: Vec<usize> = (0..tracks.len()).filter(|&n| !tracks[n].name.is_empty()).collect();
+    order.sort_by_key(|&n| std::cmp::Reverse(tracks[n].points.len()));
+    for (at, &n) in order.iter().enumerate() {
+        let Some(&owner) = order[..at].iter().find(|&&m| tracks[m].name == tracks[n].name && tracks[m].team == tracks[n].team) else { continue };
+        tracks[n].name.clear();
+        let there: HashSet<u64> = tracks[owner].points.iter().map(|p| p[0].to_bits()).collect();
+        let (mut rest, free): (Vec<[f64; 3]>, Vec<[f64; 3]>) = std::mem::take(&mut tracks[n].points).into_iter().partition(|p| there.contains(&p[0].to_bits()));
+        let known = &tracks[owner].points;
+        let near = |p: &[f64; 3], q: &[f64; 3]| dist((p[1], p[2]), (q[1], q[2])) <= 1.5 + REACH * (p[0] - q[0]).abs();
+        let place = |t: f64| known.partition_point(|k| k[0] < t);
+        let mut back = vec![];
+        for run in free.chunk_by(|a, b| b[0] - a[0] <= SPLIT && place(a[0]) == place(b[0])) {
+            let (first, last, at) = (&run[0], &run[run.len() - 1], place(run[0][0]));
+            let reached = (at == 0 || near(first, &known[at - 1])) && known.get(at).is_none_or(|k| near(last, k));
+            if reached { &mut back } else { &mut rest }.extend_from_slice(run);
+        }
+        for (n, more) in [(owner, back), (n, rest)] {
+            tracks[n].points.extend(more);
+            tracks[n].points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        }
+        measure(&mut tracks[owner]);
+        if tracks[n].points.len() > 1 {
+            measure(&mut tracks[n]);
+        }
+    }
+    tracks.retain(|k| k.points.len() > 1);
+    tracks
+}
+
 /// 検出の列から軌跡を作る。検出と切り離してあるので、保存した検出で調整できる。
 pub fn build_tracks(frames: &[Frame], h: &M3, half: bool) -> Vec<Track> {
     let tracks: Vec<Whole> = stitch(follow(frames, h, half)).into_iter().filter(|k| k.t[k.t.len() - 1] - k.t[0] >= 1.0).collect();
@@ -722,7 +756,7 @@ pub fn build_tracks(frames: &[Frame], h: &M3, half: bool) -> Vec<Track> {
     let shortest = (0.4 * length).min(15.0);
     let enough = shortest / median(frames.windows(2).map(|w| w[1].t - w[0].t).collect()).max(1e-3);
     let teams = split_teams(&tracks.iter().map(|k| (k.t.clone(), k.c.clone())).collect::<Vec<_>>());
-    adopt(tracks.iter().zip(teams).enumerate().map(|(n, (k, team))| {
+    adopt(namesakes(tracks.iter().zip(teams).enumerate().map(|(n, (k, team))| {
         // 短い断片の番号は読み違いが多く、審判などに番号はない
         let named = team >= 0 && k.t[k.t.len() - 1] - k.t[0] >= shortest && k.t.len() as f64 >= enough;
         let points = k.t.iter().zip(smooth(&k.t, &k.p)).map(|(t, p)| [*t, p.0, p.1]).collect();
@@ -731,7 +765,7 @@ pub fn build_tracks(frames: &[Frame], h: &M3, half: bool) -> Vec<Track> {
         measure(&mut out); // 丸める前の位置で測る
         out.points.iter_mut().flatten().for_each(|v| *v = round(*v, 3));
         out
-    }).collect())
+    }).collect()))
 }
 
 /// チームのAとBは解析のたびに決まるので、前の結果と逆なら入れ替える。同じ時刻に同じ場所にいた人どうしを比べる。
@@ -753,6 +787,25 @@ pub fn keep_teams(tracks: &mut [Track], before: &[Track]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_player_per_number() {
+        let track = |id, team, times: &[(f64, f64)], x: f64| {
+            let points = times.iter().flat_map(|&(a, b)| (0..).map(move |n| a + n as f64 * 0.5).take_while(move |t| *t < b)).map(|t| [t, x, 5.0]).collect();
+            Track { id, team, name: "#9".into(), distance: 0.0, seconds: 0.0, points, rest: Default::default() }
+        };
+        let owner = track(1, 0, &[(0.0, 20.0), (25.0, 60.0)], 3.0);
+        // 途切れた間(20〜25秒)は本人に戻り、同時に映る 30〜32秒は戻らない
+        let out = namesakes(vec![track(2, 0, &[(21.0, 24.0), (30.0, 32.0)], 4.0), owner.clone(), track(3, 1, &[(0.0, 9.0)], 8.0)]);
+        let of = |id| out.iter().find(|k| k.id == id).unwrap();
+        assert_eq!((of(1).name.as_str(), of(2).name.as_str(), of(3).name.as_str()), ("#9", "", "#9"));
+        assert_eq!((of(1).points.len(), of(2).points.len()), (owner.points.len() + 6, 4));
+        assert!(of(1).points.is_sorted_by(|a, b| a[0] < b[0]));
+        // 走って間に合わない遠くの人は本人ではない
+        let out = namesakes(vec![owner.clone(), track(2, 0, &[(20.0, 21.0)], 14.0)]);
+        assert_eq!(out[0].points.len(), owner.points.len());
+        assert_eq!((out[1].name.as_str(), out[1].points.len()), ("", 2));
+    }
     use crate::num::whole;
 
     #[test]
