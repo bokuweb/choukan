@@ -712,6 +712,62 @@ fn adopt(mut tracks: Vec<Track>) -> Vec<Track> {
     tracks
 }
 
+/// 番号のない軌跡のうち、番号つきの選手が途切れている間の分だけを、その選手に戻す。
+///
+/// 番号のない軌跡には別々の人の断片が集まっていることがあり、丸ごとでは誰にも足せない。行き先が1人に決まるものだけを戻す。
+fn bridge(mut tracks: Vec<Track>) -> Vec<Track> {
+    const SHORT: f64 = 0.5; // 秒。これより短い途切れは気にせず、これより短い断片は見間違いかもしれないので使わない
+    const PACE: f64 = 3.0; // m/秒。ほかに手がかりがないので、全力で走らなくても届く所に限る
+    const ALSO: f64 = 0.5; // ほかの味方もこの割合より長く映っていなければ、どちらか決められない
+    let fits = |k: &Track, part: &[[f64; 3]], speed: f64| {
+        let near = |p: &[f64; 3], q: &[f64; 3]| dist((p[1], p[2]), (q[1], q[2])) <= 1.5 + speed * (p[0] - q[0]).abs();
+        let (first, last) = (&part[0], &part[part.len() - 1]);
+        let (a, b) = (k.points.partition_point(|p| p[0] < first[0]), k.points.partition_point(|p| p[0] <= last[0]));
+        (a == 0 || near(&k.points[a - 1], first)) && k.points.get(b).is_none_or(|p| near(last, p))
+    };
+    let missing = |k: &Track, part: &[[f64; 3]]| {
+        let there: HashSet<u64> = k.points.iter().map(|p| p[0].to_bits()).collect();
+        part.iter().filter(|p| !there.contains(&p[0].to_bits())).count() as f64 > ALSO * part.len() as f64
+    };
+    let named: Vec<usize> = (0..tracks.len()).filter(|&n| tracks[n].team >= 0 && !tracks[n].name.is_empty()).collect();
+    let mut changed = BTreeSet::new();
+    for &n in &named {
+        let team = tracks[n].team;
+        let gaps: Vec<(f64, f64)> = tracks[n].points.windows(2).map(|w| (w[0][0], w[1][0])).filter(|g| g.1 - g.0 > SHORT).collect();
+        for (from, to) in gaps {
+            // 途切れの間に収まる断片 (軌跡, 始まり, 終わり)
+            let mut found: Vec<(usize, f64, f64)> = vec![];
+            for (u, k) in tracks.iter().enumerate().filter(|(_, k)| k.team == team && k.name.is_empty()) {
+                let inside = &k.points[k.points.partition_point(|p| p[0] <= from)..k.points.partition_point(|p| p[0] < to)];
+                for part in inside.chunk_by(|p, q| q[0] - p[0] <= SHORT) {
+                    let (first, last) = (part[0][0], part[part.len() - 1][0]);
+                    let other = || named.iter().any(|&m| m != n && tracks[m].team == team && missing(&tracks[m], part) && fits(&tracks[m], part, REACH));
+                    if last - first >= SHORT && fits(&tracks[n], part, PACE) && !other() {
+                        found.push((u, first, last));
+                    }
+                }
+            }
+            // 同じ時刻の候補が2つあれば、どちらか決められない
+            let alone: Vec<_> = found.iter().enumerate().filter(|(i, x)| found.iter().enumerate().all(|(j, y)| *i == j || x.2 < y.1 || y.2 < x.1)).map(|x| *x.1).collect();
+            for (u, first, last) in alone {
+                let (part, rest) = std::mem::take(&mut tracks[u].points).into_iter().partition(|p| (first..=last).contains(&p[0]));
+                tracks[u].points = rest;
+                let part: Vec<[f64; 3]> = part;
+                let at = tracks[n].points.partition_point(|p| p[0] < first);
+                tracks[n].points.splice(at..at, part);
+                changed.extend([n, u]);
+            }
+        }
+    }
+    for n in changed {
+        if tracks[n].points.len() > 1 {
+            measure(&mut tracks[n]);
+        }
+    }
+    tracks.retain(|k| k.points.len() > 1);
+    tracks
+}
+
 /// 同じチームに同じ番号の人が2人できたら、長く映っている方を本人とする。
 ///
 /// 断片が一瞬だけ重なると、残りが集まってもう1人になることがある。本人が映っていない間の分は、走って間に合う位置なら本人に戻す。
@@ -756,7 +812,7 @@ pub fn build_tracks(frames: &[Frame], h: &M3, half: bool) -> Vec<Track> {
     let shortest = (0.4 * length).min(15.0);
     let enough = shortest / median(frames.windows(2).map(|w| w[1].t - w[0].t).collect()).max(1e-3);
     let teams = split_teams(&tracks.iter().map(|k| (k.t.clone(), k.c.clone())).collect::<Vec<_>>());
-    adopt(namesakes(tracks.iter().zip(teams).enumerate().map(|(n, (k, team))| {
+    bridge(adopt(namesakes(tracks.iter().zip(teams).enumerate().map(|(n, (k, team))| {
         // 短い断片の番号は読み違いが多く、審判などに番号はない
         let named = team >= 0 && k.t[k.t.len() - 1] - k.t[0] >= shortest && k.t.len() as f64 >= enough;
         let points = k.t.iter().zip(smooth(&k.t, &k.p)).map(|(t, p)| [*t, p.0, p.1]).collect();
@@ -765,7 +821,7 @@ pub fn build_tracks(frames: &[Frame], h: &M3, half: bool) -> Vec<Track> {
         measure(&mut out); // 丸める前の位置で測る
         out.points.iter_mut().flatten().for_each(|v| *v = round(*v, 3));
         out
-    }).collect()))
+    }).collect())))
 }
 
 /// チームのAとBは解析のたびに決まるので、前の結果と逆なら入れ替える。同じ時刻に同じ場所にいた人どうしを比べる。
@@ -806,6 +862,26 @@ mod tests {
         assert_eq!(out[0].points.len(), owner.points.len());
         assert_eq!((out[1].name.as_str(), out[1].points.len()), ("", 2));
     }
+    #[test]
+    fn gaps_take_back_only_their_part() {
+        let track = |id, name: &str, times: &[(f64, f64)], x: f64| {
+            let points = times.iter().flat_map(|&(a, b)| (0..).map(move |n| a + n as f64 * 0.5).take_while(move |t| *t < b)).map(|t| [t, x, 5.0]).collect();
+            Track { id, team: 0, name: name.into(), distance: 0.0, seconds: 0.0, points, rest: Default::default() }
+        };
+        let size = |out: &[Track], id| out.iter().find(|k| k.id == id).map_or(0, |k| k.points.len());
+        // 途切れた 20〜25秒の分だけが本人に戻り、本人が映っている間の分は残る
+        let (gone, seen, loose) = (track(1, "#9", &[(0.0, 20.0), (25.0, 60.0)], 3.0), track(2, "#6", &[(0.0, 60.0)], 9.0), track(3, "", &[(20.0, 35.0)], 4.0));
+        let out = bridge(vec![gone.clone(), seen, loose.clone()]);
+        assert_eq!((size(&out, 1), size(&out, 2), size(&out, 3)), (120, 120, 20));
+        assert!(out[0].points.is_sorted_by(|a, b| a[0] < b[0]));
+        // ほかの味方も途切れていて届くなら、どちらか決められない
+        let also = track(2, "#6", &[(0.0, 20.0), (25.0, 60.0)], 5.0);
+        assert_eq!(size(&bridge(vec![gone.clone(), also, loose.clone()]), 1), gone.points.len());
+        // 走って間に合わない人は本人ではない
+        let far = track(3, "", &[(20.0, 25.0)], 14.0);
+        assert_eq!(size(&bridge(vec![gone.clone(), far]), 1), gone.points.len());
+    }
+
     use crate::num::whole;
 
     #[test]
