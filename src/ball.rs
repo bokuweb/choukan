@@ -7,8 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 
 use crate::geometry::Box4;
-use crate::image::Image;
-use crate::num::{P, dist, least, median, most, round, whole};
+use crate::num::{P, dist, least, most, round, whole};
 use crate::track::{Flight, Seen, Track};
 
 const NEARBY: f64 = 0.6; // ここまでの人は、持っていた可能性があるとして残す(単位は下と同じ)
@@ -48,45 +47,6 @@ pub type Found = [f64; 5];
 
 pub fn center(b: &Found) -> P {
     ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0)
-}
-
-/// 候補の中央の色味。明るさを除き、灰色を (0, 0) とする
-pub fn tint(frame: &Image, b: &Found) -> P {
-    let (w, h) = (b[2] - b[0], b[3] - b[1]);
-    let [x1, y1, x2, y2] = [b[0] + 0.25 * w, b[1] + 0.25 * h, b[2] - 0.25 * w + 1.0, b[3] - 0.25 * h + 1.0].map(|v| v.max(0.0) as usize);
-    let part = frame.crop(x1, y1, x2, y2);
-    let [b, g, r] = [0, 1, 2].map(|n| part.data.iter().skip(n).step_by(3).map(|&v| v as f64).sum::<f64>());
-    let all = b + g + r;
-    if all > 0.0 { (r / all - 1.0 / 3.0, g / all - 1.0 / 3.0) } else { (0.0, 0.0) }
-}
-
-/// ボールの色から外れた候補(服の白い印、床の影など)の信頼度を下げ、合う候補は上げる。
-///
-/// ボールの色は、その映像で確かに見えている候補から決める。灰色に近いボールや、まだ確かな候補が少ないときは何もしない。
-pub fn weigh_by_tint(frames: &mut [(f64, Vec<Found>)], tints: &[Vec<P>]) {
-    const SURE: f64 = 0.5; // ボールの色を決めるのに使う候補の信頼度
-    const ENOUGH: usize = 20;
-    const PLAIN: f64 = 0.03; // これより灰色に近いボールは、色では見分けられない
-    const PALE: f64 = 0.35; // 色味がボールのこの割合に届かなければ、信頼度を下げる。手で隠れると薄まるので、低めにする
-    let sure: Vec<P> = frames.iter().zip(tints).flat_map(|((_, balls), t)| balls.iter().zip(t)).filter(|(b, _)| b[4] >= SURE).map(|(_, t)| *t).collect();
-    if sure.len() < ENOUGH {
-        return;
-    }
-    let mid = (median(sure.iter().map(|t| t.0).collect()), median(sure.iter().map(|t| t.1).collect()));
-    let full = mid.0.hypot(mid.1);
-    if full < PLAIN {
-        return;
-    }
-    let spread = median(sure.iter().map(|&t| dist(t, mid)).collect());
-    for ((_, balls), tints) in frames.iter_mut().zip(tints) {
-        for (b, &t) in balls.iter_mut().zip(tints) {
-            if (t.0 * mid.0 + t.1 * mid.1) / (full * full) < PALE {
-                b[4] *= 0.3;
-            } else if dist(t, mid) < 3.0 * spread {
-                b[4] = b[4].max((1.5 * b[4]).min(SURE));
-            }
-        }
-    }
 }
 
 /// 同じ場所に出続ける候補(ゴール、床の模様、得点係の服の印など)を除く。
@@ -627,29 +587,6 @@ mod tests {
         let near = nearby(&[vec![7.6, 5.0, 0.0], vec![7.1, 5.0, 0.2]], &all, 0.5);
         assert_eq!(near, [(Some(2), 0.0), (Some(1), 0.2)]);
         assert_eq!(nearby(&[vec![12.0, 5.0, 0.1]], &all, 0.5), [(None, 0.1)]);
-    }
-
-    #[test]
-    fn ball_colour_is_learned_from_sure_finds() {
-        let (ball, logo) = ((0.07, 0.02), (0.005, 0.0));
-        let frame = |n: usize| (n as f64, vec![spot(50.0, 50.0, 0.8), spot(90.0, 50.0, 0.2), spot(20.0, 50.0, 0.2)]);
-        let run = |count: usize, ball: P| {
-            let mut frames: Vec<_> = (0..count).map(frame).collect();
-            let tints: Vec<_> = (0..count).map(|n| vec![(ball.0 + 0.001 * (n % 3) as f64, ball.1), logo, ball]).collect();
-            weigh_by_tint(&mut frames, &tints);
-            frames[1].1.iter().map(|b| round(b[4], 2)).collect::<Vec<_>>()
-        };
-        assert_eq!(run(30, ball), [0.8, 0.06, 0.3]);
-        assert_eq!(run(5, ball), [0.8, 0.2, 0.2]); // 確かな候補が足りない
-        assert_eq!(run(30, (0.01, 0.0)), [0.8, 0.2, 0.2]); // 白いボール
-    }
-
-    #[test]
-    fn tint_ignores_brightness() {
-        let image = |k: u8| Image::new(20, 20, [10 * k, 20 * k, 30 * k].repeat(400));
-        let (dark, light) = (tint(&image(2), &spot(10.0, 10.0, 0.5)), tint(&image(8), &spot(10.0, 10.0, 0.5)));
-        assert!(dist(dark, (1.0 / 6.0, 0.0)) < 1e-9 && dist(dark, light) < 1e-9);
-        assert_eq!(tint(&image(2), &spot(99.0, 99.0, 0.5)), (0.0, 0.0));
     }
 
     #[test]
