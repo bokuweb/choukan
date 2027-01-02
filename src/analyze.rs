@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use anyhow::{Result, anyhow};
 
 use crate::air::{BALL, Blob, Nets};
-use crate::ball::{Found, center};
+use crate::ball::{Found, center, tint, weigh_by_tint};
 use crate::compile::Snapshot;
 use crate::geometry::{Box4, HALF, LENGTH, M3, WIDTH, Rim, foot, hoops, inverse, on_court, project};
 use crate::image::{Image, look, moving, shirt};
@@ -129,6 +129,7 @@ impl Air {
 struct State {
     frames: Vec<Frame>,
     balls: Vec<(f64, Vec<Found>)>,
+    tints: Vec<Vec<P>>,
     blobs: Vec<Blob>,
     nets: Nets,
     t: f64,
@@ -208,6 +209,7 @@ impl Analyzer {
                 let (near, balls) = find(detect.as_mut(), &job, &p)?;
                 // 元の映像の座標に戻す
                 let boxes: Vec<Box4> = near.iter().map(|b| b.map(|v| v / p.less)).collect();
+                let tints = balls.iter().map(|b| tint(&job.frame, b)).collect();
                 let balls = balls.into_iter().map(|b| [b[0] / p.less, b[1] / p.less, b[2] / p.less, b[3] / p.less, b[4]]).collect();
                 on_boxes(job.t, &boxes);
                 let mut people = vec![];
@@ -221,6 +223,7 @@ impl Analyzer {
                 }
                 let mut out = lock(&out);
                 out.balls.push((job.t, balls));
+                out.tints.push(tints);
                 out.frames.push(Frame { t: job.t, people });
             }
             Ok(())
@@ -302,10 +305,11 @@ impl SoFar {
 
     /// いつでも呼べ、そこまでの分を compile() に渡せる形で返す
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let (mut frames, balls, blobs, nets, duration) = {
+        let (mut frames, mut balls, tints, blobs, nets, duration) = {
             let s = lock(&self.state);
-            (s.frames.clone(), s.balls.clone(), s.blobs.clone(), s.nets.clone(), s.t)
+            (s.frames.clone(), s.balls.clone(), s.tints.clone(), s.blobs.clone(), s.nets.clone(), s.t)
         };
+        weigh_by_tint(&mut balls, &tints);
         if let Some(r) = &self.reader {
             let read = lock(r).read()?;
             for p in frames.iter_mut().flat_map(|f| &mut f.people) {
